@@ -1,0 +1,16 @@
+megs: 1024
+romimage: file=/pack/BIOS-bochs-latest
+vgaromimage: file=/pack/VGABIOS-lgpl-latest
+pci: enabled=1, chipset=i440fx
+ata0: enabled=1, ioaddr1=0x1f0, ioaddr2=0x3f0, irq=14
+ata0-slave: type=cdrom, path="/pack/boot.iso", status=inserted
+boot: cdrom
+mouse: enabled=0
+cpu: count=1, ips=200000000, model=corei7_haswell_4770, reset_on_triple_fault=0
+clock: sync=realtime, time0=local
+display_library: nogui
+vga: extension=none, update_freq=1
+com1: enabled=0
+log: /dev/null
+panic: action=fatal
+error: action=report

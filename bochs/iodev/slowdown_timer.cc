@@ -147,7 +147,11 @@ void bx_slowdown_timer_c::handle_timer()
    */
   if(wanttime > (totaltime+REALTIME_Q)) {
 #if defined(EMSCRIPTEN)
+    // Sleeping needs Asyncify, which slows the whole build. The tinydock
+    // build runs without it and only uses clock sync modes that never get here.
+#if defined(BX_WASM_ASYNCIFY)
     emscripten_sleep(usectomsec((Bit32u)s.Q));
+#endif
 #elif BX_HAVE_USLEEP
     usleep(s.Q);
 #elif BX_HAVE_MSLEEP

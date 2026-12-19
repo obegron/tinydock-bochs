@@ -91,7 +91,12 @@ FSDevice *fs_disk_init(const char *root_path);
 PLUGIN_ENTRY_FOR_MODULE(mapdirVirtio9p)
 {
   if (mode == PLUGIN_INIT) {
+#if defined(EMSCRIPTEN)
+    // The host mounts the guest root here (tinydock), not the whole FS.
+    FSDevice *wasi0fs = fs_disk_init("/rootfs");
+#else
     FSDevice *wasi0fs = fs_disk_init("");
+#endif
     wasi0 = new bx_virtio_9p_ctrl_c(BX_PLUGIN_MAPDIR_VIRTIO_9P, "wasi0", wasi0fs);
     BX_REGISTER_DEVICE_DEVMODEL(plugin, type, wasi0, BX_PLUGIN_MAPDIR_VIRTIO_9P);
   } else if (mode == PLUGIN_FINI) {

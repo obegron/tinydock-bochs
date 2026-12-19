@@ -1,0 +1,19 @@
+#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs dev /dev 2>/dev/null
+mount -o remount,rw /; mount -t tmpfs tmpfs /tmp; mkdir -p /dev/shm; mount -t tmpfs shm /dev/shm; mkdir -p /run/postgresql; chown postgres /run/postgresql
+ip link set lo up
+echo "QINIT cpus=$(nproc) $(uname -r)"; grep -m1 "model name" /proc/cpuinfo
+D=/var/lib/postgresql/data
+for alloc in musl jemalloc musl jemalloc; do
+  pre=; [ $alloc = jemalloc ] && pre=/usr/lib/libjemalloc.so.2
+  t0=$(cut -d' ' -f1 /proc/uptime)
+  su-exec postgres env LD_PRELOAD=$pre postgres -D $D -c fsync=off -c listen_addresses=127.0.0.1 >/tmp/pg.log 2>&1 &
+  i=0; until su-exec postgres pg_isready -q -h 127.0.0.1; do sleep 0.2; i=$((i+1)); [ $i -gt 600 ] && { echo QFAIL; cat /tmp/pg.log; reboot -f; }; done
+  t1=$(cut -d' ' -f1 /proc/uptime)
+  echo "QMARK a $(cut -d" " -f1 /proc/uptime)"; r=$(su-exec postgres psql -X -At -h 127.0.0.1 -U test -d postgres -v ON_ERROR_STOP=1 -f /probe.sql 2>&1 | grep write=)
+  echo "QMARK b $(cut -d" " -f1 /proc/uptime)"; su-exec postgres psql -X -At -h 127.0.0.1 -U test -d postgres -c "DROP TABLE b" >/dev/null
+  echo "QRESULT $alloc start_s=$t0..$t1 $r"
+  su-exec postgres pg_ctl -D $D -m fast stop >/dev/null
+done
+echo QDONE; sync; poweroff -f
