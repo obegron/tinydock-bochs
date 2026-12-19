@@ -203,6 +203,9 @@ typedef struct {
     char *client_id;
 } FSLock;
 
+typedef void FSOpenCompletionFunc(FSDevice *fs, FSQID *qid, int err,
+                                  void *opaque);
+
 struct FSDevice {
     void (*fs_end)(FSDevice *s);
     void (*fs_delete)(FSDevice *s, FSFile *f);
@@ -213,7 +216,8 @@ struct FSDevice {
                    FSFile *f, int n, char **names);
     int (*fs_mkdir)(FSDevice *fs, FSQID *qid, FSFile *f,
                     const char *name, uint32_t mode, uint32_t gid);
-    int (*fs_open)(FSDevice *fs, FSQID *qid, FSFile *f, uint32_t flags, void *opaque);
+    int (*fs_open)(FSDevice *fs, FSQID *qid, FSFile *f, uint32_t flags,
+                   FSOpenCompletionFunc *cb, void *opaque);
     int (*fs_create)(FSDevice *fs, FSQID *qid, FSFile *f, const char *name, 
                      uint32_t flags, uint32_t mode, uint32_t gid);
     int (*fs_stat)(FSDevice *fs, FSFile *f, FSStat *st);
@@ -372,6 +376,7 @@ public:
     Bit32u next_cap_offset;
   } s;
   int get_desc_rw_size(int *pread_size, int *pwrite_size, int queue_idx, int desc_idx);
+  void queue_notify(int queue_idx); // also re-run after an async 9p open
 
 private:
   bool mem_read(bx_phy_address addr, unsigned len, void *data);
@@ -381,7 +386,6 @@ private:
   void virtio_config_write(Bit32u offset, Bit32u val, unsigned len);
   Bit32u virtio_config_read(uint32_t offset, unsigned len);
   int get_desc(VIRTIODesc *desc, int queue_idx, int desc_idx);
-  void queue_notify(int queue_idx);
   void virtio_reset();
   int memcpy_to_from_queue(Bit8u *buf, int queue_idx, int desc_idx, int offset, int count, bool to_queue);
   int virtio_memcpy_to_ram(virtio_phys_addr_t addr,  Bit8u *buf, int count);
@@ -466,6 +470,7 @@ typedef struct VIRTIO9PDevice {
     FSDevice *fs;
     int msize; /* maximum message size */
     struct list_head fid_list; /* list of FIDDesc */
+    bool req_in_progress; /* an open waits for file data (fs_net) */
 } VIRTIO9PDevice;
 
 typedef struct {
@@ -473,6 +478,7 @@ typedef struct {
     int queue_idx;
     int desc_idx;
     uint16_t tag;
+    class bx_virtio_9p_ctrl_c *ctrl;
 } P9OpenInfo;
 
 class bx_virtio_9p_ctrl_c : public bx_virtio_ctrl_c {
@@ -489,6 +495,7 @@ public:
   void virtio_9p_send_reply(int queue_idx, int desc_idx, Bit8u id, Bit16u tag, Bit8u *buf, int buf_len);
   void virtio_9p_send_error(int queue_idx, int desc_idx, Bit16u tag, Bit32u error);
   void virtio_9p_open_reply(FSDevice *fs, FSQID *qid, int err, P9OpenInfo *oi);
+  void virtio_9p_open_done(FSDevice *fs, FSQID *qid, int err, P9OpenInfo *oi);
   int unmarshall(int queue_idx, int desc_idx, int *poffset, const char *fmt, ...);
 
 private:

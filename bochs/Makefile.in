@@ -144,6 +144,14 @@ NONINLINE_OBJS = \
 	crc.o \
 	bxthread.o \
 	wasm.o \
+	tinyemu/fs_net.o \
+	tinyemu/fs_wget.o \
+	tinyemu/fs_utils.o \
+	tinyemu/fs.o \
+	tinyemu/cutils.o \
+	tinyemu/aes.o \
+	tinyemu/sha256.o \
+	tinyemu/json.o \
 	@EXTRA_BX_OBJS@
 
 EXTERN_ENVIRONMENT_OBJS = \

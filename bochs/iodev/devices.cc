@@ -24,6 +24,10 @@
 
 
 #include "iodev.h"
+
+#if defined(EMSCRIPTEN)
+extern "C" int td_net_enabled(void); // tinydock/td_lib.js
+#endif
 #include "gui/keymap.h"
 #include "instrument.h"
 
@@ -363,6 +367,11 @@ void bx_devices_c::init(BX_MEM_C *newmem)
   PLUG_load_plugin(mapdirVirtio9p, PLUGTYPE_STANDARD);
   PLUG_load_plugin(packVirtio9p, PLUGTYPE_STANDARD);
   PLUG_load_plugin(stdioVirtioConsole, PLUGTYPE_STANDARD);
+#if defined(EMSCRIPTEN)
+  // Only with a host network behind it; otherwise the guest's DHCP client
+  // retries on a dead link for up to 40 s.
+  if (td_net_enabled())
+#endif
   PLUG_load_plugin(socketVirtioNet, PLUGTYPE_STANDARD);
 #endif
   bx_init_plugins();

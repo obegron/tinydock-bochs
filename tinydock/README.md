@@ -49,10 +49,26 @@ entry points as the JSLinux emulator: `_console_queue_char(c)`,
 `_console_resize_event()`, plus `Module.tdConsoleWrite(bytes)` and
 `Module.tdConsoleSize() -> [cols, rows]`.
 
-tinydock's rootfs on this build (2026-12-20): banner 49 s, Docker API ready
-70 s, `docker load` of alpine 6.7 s, `docker run --rm alpine echo` 7–8 s.
-Bellard's emulator: shell ~4 s, Docker ready ~26 s.
+## Root filesystem
+
+With `Module.tdRootfsUrl` set, the root 9p device (tag `root`) serves the
+TinyEMU/JSLinux network layout (`head` + `files/`, tinydock's `dist/rootfs`)
+with TinyEMU's MIT `fs_net` (`bochs/tinyemu/`), fetching through
+`XMLHttpRequest` like JSLinux. It keeps ownership and modes, has a writable
+in-memory overlay, and carries the `/.fscmd` channel tinydock's agent uses.
+File data stays in wasm memory. `Module.tdRootfsReady()` fires once `head`
+and the file list are loaded. Without a URL, the host directory mounted at
+`/rootfs` is served on tag `wasi0` (ktock's backend, host uid/gid).
+
+The virtio-net device is attached only with `Module.tdNetEnabled`; a dead
+link made tinydock's DHCP client wait up to 40 s.
+
+tinydock's dist (kernel via GRUB ISO, `dist/rootfs` over fs_net), 2026-12-20:
+banner 8.7 s (~7 s of it BIOS and GRUB), Docker API ready 28.2 s. Bellard's
+emulator: shell ~4 s, Docker ready ~26 s. Before (host-directory rootfs):
+`docker load` of alpine 6.7 s, `docker run --rm alpine echo` 7–8 s.
 
 ## Known issues
-- 9p reports host uid/gid and ignores chown.
+- The host-directory 9p (`wasi0`) reports host uid/gid and ignores chown.
+- No network backend yet.
 - Guest clock follows executed instructions, not host time.

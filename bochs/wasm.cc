@@ -88,16 +88,37 @@ FSVirtFile *get_vm_info()
 FSDevice *fs_disk_init_with_info(const char *root_path, const char *info_path, FSVirtFile *info);
 FSDevice *fs_disk_init(const char *root_path);
 
+#if defined(EMSCRIPTEN)
+// tinydock root filesystem. With Module.tdRootfsUrl set, serve the
+// TinyEMU/JSLinux network 9p layout (head + files/, see tinyemu/fs_net.c) on
+// mount tag "root", fetched through XMLHttpRequest like JSLinux does.
+// Otherwise map the host directory mounted at /rootfs on tag "wasi0".
+extern "C" FSDevice *fs_net_init(const char *url, void (*start_cb)(void *opaque),
+                                 void *start_opaque);
+extern "C" char *td_rootfs_url(void);   // tinydock/td_lib.js
+extern "C" void td_rootfs_ready(void);
+static void td_rootfs_start(void *opaque) { td_rootfs_ready(); }
+#endif
+
 PLUGIN_ENTRY_FOR_MODULE(mapdirVirtio9p)
 {
   if (mode == PLUGIN_INIT) {
 #if defined(EMSCRIPTEN)
-    // The host mounts the guest root here (tinydock), not the whole FS.
-    FSDevice *wasi0fs = fs_disk_init("/rootfs");
+    char *url = td_rootfs_url();
+    FSDevice *wasi0fs;
+    const char *tag = "wasi0";
+    if (url) {
+      wasi0fs = fs_net_init(url, td_rootfs_start, NULL);
+      tag = "root";
+      free(url);
+    } else {
+      wasi0fs = fs_disk_init("/rootfs");
+    }
+    wasi0 = new bx_virtio_9p_ctrl_c(BX_PLUGIN_MAPDIR_VIRTIO_9P, (char *)tag, wasi0fs);
 #else
     FSDevice *wasi0fs = fs_disk_init("");
-#endif
     wasi0 = new bx_virtio_9p_ctrl_c(BX_PLUGIN_MAPDIR_VIRTIO_9P, "wasi0", wasi0fs);
+#endif
     BX_REGISTER_DEVICE_DEVMODEL(plugin, type, wasi0, BX_PLUGIN_MAPDIR_VIRTIO_9P);
   } else if (mode == PLUGIN_FINI) {
     delete wasi0;
@@ -825,7 +846,8 @@ static int fs_mkdir(FSDevice *fs, FSQID *qid, FSFile *f,
     return 0;
 }
 
-static int fs_open(FSDevice *fs, FSQID *qid, FSFile *f, uint32_t flags, void *opaque)
+static int fs_open(FSDevice *fs, FSQID *qid, FSFile *f, uint32_t flags,
+                   FSOpenCompletionFunc *cb, void *opaque)
 {
     struct stat st;
     fs_close(fs, f);
@@ -1917,6 +1939,7 @@ bx_virtio_9p_ctrl_c::bx_virtio_9p_ctrl_c(char *plugin_name, char *mount_tag, FSD
   BX_VIRTIO_9P_THIS plugin_name = plugin_name;
   BX_VIRTIO_9P_THIS p9fs.fs = fs;
   BX_VIRTIO_9P_THIS p9fs.msize = 8192;
+  BX_VIRTIO_9P_THIS p9fs.req_in_progress = false;
 }
 
 bx_virtio_9p_ctrl_c::~bx_virtio_9p_ctrl_c()
@@ -2240,6 +2263,21 @@ void bx_virtio_9p_ctrl_c::virtio_9p_open_reply(FSDevice *fs, FSQID *qid, int err
     free(oi);
 }
 
+static void virtio_9p_open_cb(FSDevice *fs, FSQID *qid, int err, void *opaque)
+{
+    P9OpenInfo *oi = (P9OpenInfo *)opaque;
+    oi->ctrl->virtio_9p_open_done(fs, qid, err, oi);
+}
+
+void bx_virtio_9p_ctrl_c::virtio_9p_open_done(FSDevice *fs, FSQID *qid, int err, P9OpenInfo *oi)
+{
+    int queue_idx = oi->queue_idx;
+    virtio_9p_open_reply(fs, qid, err, oi);
+    BX_VIRTIO_9P_THIS p9fs.req_in_progress = false;
+    /* handle next requests */
+    queue_notify(queue_idx);
+}
+
 int bx_virtio_9p_ctrl_c::device_recv(int queue_idx, int desc_idx, int read_size, int write_size)
 {
     VIRTIO9PDevice *s = &BX_VIRTIO_9P_THIS p9fs;
@@ -2252,6 +2290,9 @@ int bx_virtio_9p_ctrl_c::device_recv(int queue_idx, int desc_idx, int read_size,
 
     if (queue_idx != 0)
         return 0;
+
+    if (BX_VIRTIO_9P_THIS p9fs.req_in_progress)
+        return -1;
 
     offset = 0;
     header_len = 4 + 1 + 2;
@@ -2316,8 +2357,14 @@ int bx_virtio_9p_ctrl_c::device_recv(int queue_idx, int desc_idx, int read_size,
             oi->queue_idx = queue_idx;
             oi->desc_idx = desc_idx;
             oi->tag = tag;
-            err = fs->fs_open(fs, &qid, f, flags, oi);
-            virtio_9p_open_reply(fs, &qid, err, oi);
+            oi->ctrl = this;
+            err = fs->fs_open(fs, &qid, f, flags, virtio_9p_open_cb, oi);
+            if (err <= 0) {
+                virtio_9p_open_reply(fs, &qid, err, oi);
+            } else {
+                // fs_net: the file is being fetched; the callback replies.
+                BX_VIRTIO_9P_THIS p9fs.req_in_progress = true;
+            }
         }
         break;
     case 14: /* lcreate */
