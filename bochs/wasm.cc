@@ -132,7 +132,51 @@ bool init_done = false;
 int init_str_pos = 0;
 char init_str_buf[INIT_STR_POS_MAX];
 
+#if defined(EMSCRIPTEN)
+extern volatile bool bx_td_yield_request;
+static void td_yield_handler(void *) { bx_td_yield_request = true; }
+
+// tinydock host console: output goes to Module.tdConsoleWrite, input comes
+// from console_queue_char(), the size from Module.tdConsoleSize. Same entry
+// points as the JSLinux emulator, so the host glue can drive either.
+EM_JS(void, td_console_out, (const uint8_t *buf, int len), {
+  if (Module.tdConsoleWrite) Module.tdConsoleWrite(HEAPU8.slice(buf, buf + len));
+});
+EM_JS(int, td_console_size, (int *w, int *h), {
+  if (!Module.tdConsoleSize) return 0;
+  const [cols, rows] = Module.tdConsoleSize();
+  HEAP32[w >> 2] = cols; HEAP32[h >> 2] = rows;
+  return 1;
+});
+
+#define TD_IN_SIZE 4096
+static uint8_t td_in[TD_IN_SIZE];
+static unsigned td_in_head, td_in_tail; // head: next read, tail: next write
+static bool td_resize_pending = true;
+void td_wake_console();
+
+extern "C" EMSCRIPTEN_KEEPALIVE void console_queue_char(int c)
+{
+  if (td_in_tail - td_in_head < TD_IN_SIZE)
+    td_in[td_in_tail++ % TD_IN_SIZE] = (uint8_t)c;
+  td_wake_console();
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void console_resize_event(void)
+{
+  td_resize_pending = true;
+  td_wake_console();
+}
+
 static void console_write(void *opaque, const uint8_t *buf, int len)
+{
+  td_console_out(buf, len);
+}
+
+static void console_write_c2w(void *opaque, const uint8_t *buf, int len)
+#else
+static void console_write(void *opaque, const uint8_t *buf, int len)
+#endif
 {
     int off = 0;
     if (!init_start) {
@@ -214,6 +258,12 @@ static inline int min_int(int a, int b);
 
 static int console_read(void *opaque, uint8_t *buf, int len)
 {
+#if defined(EMSCRIPTEN)
+  int n = 0;
+  while (n < len && td_in_head != td_in_tail)
+    buf[n++] = td_in[td_in_head++ % TD_IN_SIZE];
+  return n;
+#endif
   if ((init_start) && (!init_done)) {
     int l = min_int(strlen(init_done_str) - init_done_str_pos, len);
     memcpy(buf, init_done_str + init_done_str_pos, l);
@@ -2790,7 +2840,23 @@ void bx_virtio_console_ctrl_c::init()
 
   BX_VIRTIO_CONSOLE_THIS timer_id = DEV_register_timer(this, rx_timer_handler, 0, false, false, "virtio-console.rx");
   bx_pc_system.activate_timer(BX_VIRTIO_CONSOLE_THIS timer_id, 100, false); /* not continuous */
+#if defined(EMSCRIPTEN)
+  // Return to the host event loop every 10 ms of emulated time.
+  bx_pc_system.register_timer(this, td_yield_handler, 10000, true, true, "tinydock.yield");
+#endif
 }
+
+void bx_virtio_console_ctrl_c::wake_rx()
+{
+  bx_pc_system.activate_timer(BX_VIRTIO_CONSOLE_THIS timer_id, 100, false);
+}
+
+#if defined(EMSCRIPTEN)
+void td_wake_console()
+{
+  if (stdio_v) stdio_v->wake_rx();
+}
+#endif
 
 int bx_virtio_console_ctrl_c::device_recv(int queue_idx, int desc_idx, int read_size, int write_size)
 {
@@ -2877,6 +2943,13 @@ static void console_get_size(STDIODevice *s, int *pw, int *ph)
    /* default values */
    width = 80;
    height = 25;
+#if defined(EMSCRIPTEN)
+   if (td_console_size(&width, &height)) {
+     *pw = width;
+     *ph = height;
+     return;
+   }
+#endif
 //  if (ioctl(s->stdin_fd, TIOCGWINSZ, &ws) == 0 &&
 //      ws.ws_col >= 4 && ws.ws_row >= 4) {
 //      width = ws.ws_col;
@@ -2894,6 +2967,27 @@ void bx_virtio_console_ctrl_c::rx_timer_handler(void *this_ptr)
     struct timeval tv;
     int stdin_fd;
     bool enable_stdin = !(SIM->get_param_bool(BXPN_WASM_NOSTDIN)->get());
+#if defined(EMSCRIPTEN)
+    STDIODevice *s0 = (STDIODevice *)class_ptr->dev.cs->opaque;
+    int width, height;
+    if (td_resize_pending) {
+      console_get_size(s0, &width, &height);
+      class_ptr->virtio_console_resize_event(width, height);
+      td_resize_pending = false;
+    }
+    if (td_in_head != td_in_tail && class_ptr->virtio_console_can_write_data()) {
+      uint8_t buf[128];
+      int len = min_int(class_ptr->virtio_console_get_write_len(), sizeof(buf));
+      ret = console_read(s0, buf, len);
+      if (ret > 0)
+        class_ptr->virtio_console_write_data(buf, ret);
+    }
+    // More input waiting: come back soon. Otherwise console_queue_char()
+    // re-arms the timer when the host queues a key.
+    if (td_in_head != td_in_tail)
+      bx_pc_system.activate_timer(class_ptr->timer_id, 100, false);
+    return;
+#endif
 
     FD_ZERO(&rfds);
     FD_ZERO(&wfds);

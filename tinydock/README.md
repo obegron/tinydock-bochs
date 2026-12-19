@@ -39,9 +39,20 @@ PACK_DIR holds `bochsrc` (read from `/pack/bochsrc`), the BIOS files and
 `guest/` builds a GRUB ISO for tinydock's kernel; tinydock's rootfs boots
 unchanged to its banner in ~49 s, ~41 s of it init over 9p.
 
-## Known issues
+## Host interface
 
-- The console swallows `=` (container2wasm's start marker) and ignores stdin
-  until it sees it.
+The guest runs in slices: a Bochs timer requests a yield every 10 ms of
+emulated time, `cpu_loop` returns at the next trace boundary (or from the HLT
+wait), and the host calls `_td_run()` again from its event loop. It returns 0
+while running, 1 when halted, -1 after shutdown. The console uses the same
+entry points as the JSLinux emulator: `_console_queue_char(c)`,
+`_console_resize_event()`, plus `Module.tdConsoleWrite(bytes)` and
+`Module.tdConsoleSize() -> [cols, rows]`.
+
+tinydock's rootfs on this build (2026-12-20): banner 49 s, Docker API ready
+70 s, `docker load` of alpine 6.7 s, `docker run --rm alpine echo` 7–8 s.
+Bellard's emulator: shell ~4 s, Docker ready ~26 s.
+
+## Known issues
 - 9p reports host uid/gid and ignores chown.
 - Guest clock follows executed instructions, not host time.

@@ -23,6 +23,10 @@
 #define NEED_CPU_REG_SHORTCUTS 1
 #include "bochs.h"
 #include "cpu.h"
+
+#if defined(EMSCRIPTEN)
+extern volatile bool bx_td_yield_request;
+#endif
 #define LOG_THIS BX_CPU_THIS_PTR
 
 #include "iodev/iodev.h"
@@ -98,6 +102,12 @@ bool BX_CPU_C::handleWaitForEvent(void)
       // setting kill_bochs_request causes the cpu loop to return ASAP.
       return 1; // Return to caller of cpu_loop.
     }
+
+#if defined(EMSCRIPTEN)
+    // Halted: give the host a chance to deliver input and packets.
+    if (bx_td_yield_request)
+      return 1; // Return to caller of cpu_loop.
+#endif
 
     BX_TICKN(10); // when in HLT run time faster for single CPU
   }

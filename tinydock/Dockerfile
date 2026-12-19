@@ -13,7 +13,7 @@ RUN CFLAGS="$OPT -DEMSCRIPTEN -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sTOT
     --disable-large-ramfile --disable-show-ips --disable-stats --disable-logging \
     --enable-repeat-speedups --enable-fast-function-calls --disable-trace-linking --enable-handlers-chaining --enable-avx > /configure.log 2>&1 \
  || { tail -30 /configure.log; exit 1; }
-RUN emmake make -j$(nproc) bochs EMU_DEPS="-lnodefs.js -sEXPORTED_RUNTIME_METHODS=FS" > /make.log 2>&1 \
+RUN emmake make -j$(nproc) bochs EMU_DEPS="-lnodefs.js -sEXPORTED_RUNTIME_METHODS=FS,ccall,cwrap" > /make.log 2>&1 \
  || { grep -m5 -A5 " error" /make.log; exit 1; }
 RUN mkdir /out && cp bochs /out/bochs.js && cp bochs.wasm /out/ && cp bios/BIOS-bochs-latest bios/VGABIOS-lgpl-latest /out/
 FROM scratch

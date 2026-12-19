@@ -54,6 +54,10 @@ jmp_buf BX_CPU_C::jmp_buf_env;
 
 bool resumed = false;
 
+// Set by a timer (tinydock, emscripten) so the CPU loop returns to the host
+// event loop at the next trace boundary; td_run() resumes it.
+volatile bool bx_td_yield_request = false;
+
 int BX_CPU_C::cpu_loop(void)
 {
   // jmp_buf_env.state = 0;
@@ -91,12 +95,17 @@ int BX_CPU_C::cpu_loop(void)
 
   while (1) {
 
+#if defined(EMSCRIPTEN)
+    if (bx_td_yield_request)
+      return CI_INIT_DONE;
+#else
     if (!resumed) {
       if (SIM->get_param_bool(BXPN_WASM_INITDONE)->get()) {
         resumed = true;
         return CI_INIT_DONE;
       }
     }
+#endif
 
     // check on events which occurred for previous instructions (traps)
     // and ones which are asynchronous to the CPU (hardware interrupts)

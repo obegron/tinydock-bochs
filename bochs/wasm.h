@@ -524,6 +524,7 @@ typedef struct VIRTIOConsoleDevice {
 
 class bx_virtio_console_ctrl_c : public bx_virtio_ctrl_c {
 public:
+  void wake_rx(); // host queued input (tinydock)
   bx_virtio_console_ctrl_c(char *plugin_name, CharacterDevice *cs);
   virtual ~bx_virtio_console_ctrl_c();
   virtual void init(void);

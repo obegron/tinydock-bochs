@@ -36,6 +36,9 @@
 
 #if defined(EMSCRIPTEN) || defined(WASI)
 #include "wasm.h"
+#if defined(EMSCRIPTEN)
+#include <emscripten.h>
+#endif
 #endif
 
 #ifdef WASI
@@ -923,7 +926,14 @@ int CDECL main(int argc, char *argv[])
     fprintf(stderr, "failed to init vm");
     return -1;
   }
+#if defined(EMSCRIPTEN)
+  // init_vm() ran the machine up to its first yield. The host resumes it
+  // with td_run(); keep the runtime alive for that.
+  emscripten_exit_with_live_runtime();
+  return 0;
+#else
   return start_vm();
+#endif
 }
 #endif
 
@@ -1320,11 +1330,23 @@ bool load_and_init_display_lib(void)
   return (bx_gui != NULL);
 }
 
+#if defined(EMSCRIPTEN)
+extern volatile bool bx_td_yield_request;
+#endif
+
 int start_loop(void)
 {
   int r = 0;
   while (1) {
     r = BX_CPU(0)->cpu_loop();
+#if defined(EMSCRIPTEN)
+    // First yield: return out of main(). The host then calls td_run().
+    if (bx_td_yield_request) {
+      bx_td_yield_request = false;
+      vm_init_done = true;
+      return CI_INIT_DONE;
+    }
+#endif
     if (r == CI_INIT_DONE) {
       vm_init_done = true;
       return CI_INIT_DONE;
@@ -1334,6 +1356,23 @@ int start_loop(void)
   }
   return 0;
 }
+
+#if defined(EMSCRIPTEN)
+// Run the guest for one slice (~10 ms of emulated time, or until the CPU
+// halts). Returns 0 while running, 1 if the CPU is halted waiting for an
+// interrupt, -1 once Bochs has shut down.
+extern "C" EMSCRIPTEN_KEEPALIVE int td_run(void)
+{
+  if (bx_pc_system.kill_bochs_request) return -1;
+  BX_CPU(0)->cpu_loop();
+  bx_td_yield_request = false;
+  if (bx_pc_system.kill_bochs_request) {
+    bx_atexit();
+    return -1;
+  }
+  return BX_CPU(0)->activity_state != BX_CPU_C::BX_ACTIVITY_STATE_ACTIVE ? 1 : 0;
+}
+#endif
 
 int bx_begin_simulation(int argc, char *argv[])
 {
