@@ -81,4 +81,8 @@ emulator: shell ~4 s, Docker ready ~26 s. Before (host-directory rootfs):
 
 ## Known issues
 - The host-directory 9p (`wasi0`) reports host uid/gid and ignores chown.
-- Guest clock follows executed instructions, not host time.
+- The probe kernel uses the TSC clocksource, which in Bochs counts executed
+  instructions (analyze.mjs rescales). tinydock's kernel boots with
+  `tsc=unstable` (jiffies), and with `clock: sync=realtime` its clock tracks
+  host time (20 s sleep and 42 s busy loop both within 0.1 s). With
+  `time0=utc` the date is ~12 s ahead after boot; tinydock's agent resyncs.
