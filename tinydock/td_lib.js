@@ -40,6 +40,11 @@ addToLibrary({
   td_rootfs_url: function () {
     return Module.tdRootfsUrl ? stringToNewUTF8(Module.tdRootfsUrl) : 0;
   },
+  // Guest-to-host packet, as JSLinux's net_recv_packet: the host's
+  // net_state.recv_packet() must use or copy the bytes before returning.
+  td_net_send: function (buf, len) {
+    if (typeof net_state == 'object' && net_state) net_state.recv_packet(HEAPU8.subarray(buf, buf + len));
+  },
   td_net_enabled: function () {
     return Module.tdNetEnabled ? 1 : 0;
   },

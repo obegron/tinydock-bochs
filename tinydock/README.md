@@ -60,8 +60,19 @@ File data stays in wasm memory. `Module.tdRootfsReady()` fires once `head`
 and the file list are loaded. Without a URL, the host directory mounted at
 `/rootfs` is served on tag `wasi0` (ktock's backend, host uid/gid).
 
-The virtio-net device is attached only with `Module.tdNetEnabled`; a dead
-link made tinydock's DHCP client wait up to 40 s.
+## Network
+
+With `Module.tdNetEnabled`, virtio-net is attached with the JSLinux
+emulator's entry points: guest packets go to `net_state.recv_packet(bytes)`,
+the host delivers with `_net_write_packet(ptr, len)` and gates the link with
+`_net_set_carrier(state)`. Without it there is no NIC (a dead link made
+tinydock's DHCP client wait up to 40 s). `run.cjs --relay lib/relay.mjs`
+connects it to tinydock's rootlessRelay like `lib/emulator-worker.mjs`.
+
+Through the relay (2026-12-20): DHCP lease at boot, Docker API forwarded to
+the host answers in 418 ms, in-VM `docker pull alpine:3` 17.3 s (tinydock's
+README: 28 s in-VM on JSLinux, 10.7 s with its host-side fast pull),
+`docker run alpine wget` reaches the internet.
 
 tinydock's dist (kernel via GRUB ISO, `dist/rootfs` over fs_net), 2026-12-20:
 banner 8.7 s (~7 s of it BIOS and GRUB), Docker API ready 28.2 s. Bellard's
@@ -70,5 +81,4 @@ emulator: shell ~4 s, Docker ready ~26 s. Before (host-directory rootfs):
 
 ## Known issues
 - The host-directory 9p (`wasi0`) reports host uid/gid and ignores chown.
-- No network backend yet.
 - Guest clock follows executed instructions, not host time.

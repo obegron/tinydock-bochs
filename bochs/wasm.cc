@@ -341,10 +341,67 @@ bx_virtio_net_ctrl_c *socket0;
 EthernetDevice *socket_net;
 static EthernetDevice *socket_net_init();
 
+#if defined(EMSCRIPTEN)
+// tinydock host network, with the JSLinux emulator's entry points: packets
+// from the guest go to net_state.recv_packet(bytes) (tinydock/td_lib.js);
+// the host delivers packets with net_write_packet(ptr, len) and gates the
+// link with net_set_carrier(state). tinydock connects these to rootlessRelay.
+extern "C" void td_net_send(const uint8_t *buf, int len); // td_lib.js
+static bool td_carrier = true;
+
+static void js_write_packet(EthernetDevice *net, const uint8_t *buf, int len)
+{
+  if (td_carrier) td_net_send(buf, len);
+}
+
+static uint8_t *js_alloc_packet(EthernetDevice *net, int len)
+{
+  return (uint8_t *)malloc(len);
+}
+
+static void js_select_fill(EthernetDevice *net, int *pfd_max, fd_set *rfds,
+                           fd_set *wfds, fd_set *efds, int *pdelay) {}
+static void js_select_poll(EthernetDevice *net, fd_set *rfds, fd_set *wfds,
+                           fd_set *efds, int select_ret) {}
+static int js_watch(EthernetDevice *net) { return -1; } // nothing to poll
+
+static EthernetDevice *js_net_init()
+{
+  EthernetDevice *net = (EthernetDevice *)mallocz(sizeof(*net));
+  net->mac_addr[0] = 0x02; // locally administered, like JSLinux
+  for (int i = 1; i < 6; i++)
+    net->mac_addr[i] = (uint8_t)(emscripten_random() * 256);
+  net->write_packet = js_write_packet;
+  net->alloc_packet = js_alloc_packet;
+  net->select_fill = js_select_fill;
+  net->select_poll = js_select_poll;
+  net->watch = js_watch;
+  return net;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void net_write_packet(const uint8_t *buf, int len)
+{
+  EthernetDevice *net = socket_net;
+  if (!net || !td_carrier || !net->virtio_device) return;
+  // Dropped if the guest has no receive buffer posted, as in JSLinux.
+  if (net->virtio_device->virtio_net_can_write_packet(net))
+    net->virtio_device->virtio_net_write_packet(net, buf, len);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void net_set_carrier(int state)
+{
+  td_carrier = state != 0;
+}
+#endif
+
 PLUGIN_ENTRY_FOR_MODULE(socketVirtioNet)
 {
   if (mode == PLUGIN_INIT) {
+#if defined(EMSCRIPTEN)
+    socket_net = js_net_init();
+#else
     socket_net = socket_net_init();
+#endif
     socket0 = new bx_virtio_net_ctrl_c(BX_PLUGIN_SOCKET_VIRTIO_NET, socket_net);
     BX_REGISTER_DEVICE_DEVMODEL(plugin, type, socket0, BX_PLUGIN_SOCKET_VIRTIO_NET);
   } else if (mode == PLUGIN_FINI) {

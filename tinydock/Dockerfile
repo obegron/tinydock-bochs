@@ -9,7 +9,7 @@ WORKDIR /Bochs/bochs
 ARG OPT="-Os -fwasm-exceptions -sSUPPORT_LONGJMP=wasm -mtail-call"
 RUN CFLAGS="$OPT -DEMSCRIPTEN -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sTOTAL_MEMORY=67108864 -sNO_EXIT_RUNTIME=1 -sFORCE_FILESYSTEM=1 -D__GNU__" \
     CXXFLAGS="$CFLAGS" \
-    LDFLAGS="$OPT -lnodefs.js --js-library=/Bochs/tinydock/td_lib.js -sEXPORTED_RUNTIME_METHODS=FS,ccall,cwrap,HEAPU8" \
+    LDFLAGS="$OPT -lnodefs.js --js-library=/Bochs/tinydock/td_lib.js -sEXPORTED_RUNTIME_METHODS=FS,ccall,cwrap,HEAPU8 -sEXPORTED_FUNCTIONS=_main,_malloc,_free" \
     emconfigure ./configure --host wasm32-unknown-emscripten --enable-x86-64 --with-nogui --enable-usb --enable-usb-ehci \
     --disable-large-ramfile --disable-show-ips --disable-stats --disable-logging \
     --enable-repeat-speedups --enable-fast-function-calls --disable-trace-linking --enable-handlers-chaining --enable-avx > /configure.log 2>&1 \

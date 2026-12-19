@@ -12,17 +12,23 @@
 // Without a TTY, output lines are stamped with host seconds since start.
 // --after/--send pairs type CMD once TEXT has appeared on the console.
 // QDONE on the console, or Ctrl-] on a TTY, ends the run.
+//
+// --relay RELAY_MJS: start tinydock's rootlessRelay (lib/relay.mjs) and
+// connect the guest NIC to it as tinydock does. A console line
+// "QFWD <guest-ip> <port>" forwards that guest port to the host and prints
+// GET /version from it (for the Docker API on 2375).
 const path = require("node:path");
 const fs = require("node:fs");
 const vm = require("node:vm");
 
 const args = process.argv.slice(2);
 const positional = [], script = [];
-let netRootfs = null;
+let netRootfs = null, relayLib = null, relay = null;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--after") script.push({ after: args[++i], send: null });
   else if (args[i] === "--send") script[script.length - 1].send = args[++i];
   else if (args[i] === "--net-rootfs") netRootfs = path.resolve(args[++i]);
+  else if (args[i] === "--relay") relayLib = path.resolve(args[++i]);
   else positional.push(args[i]);
 }
 const [build, pack, rootfs] = positional;
@@ -40,6 +46,8 @@ function output(bytes) {
     }
   }
   seen = (seen + Buffer.from(bytes).toString("latin1")).slice(-4096);
+  const fwd = /QFWD (\d+\.\d+\.\d+\.\d+) (\d+)\r?\n/.exec(seen);
+  if (fwd && relay) { seen = seen.slice(fwd.index + fwd[0].length); forward(fwd[1], +fwd[2]); }
   if (seen.includes("QDONE")) finish(0);
   while (script.length && seen.includes(script[0].after)) {
     const { send } = script.shift();
@@ -52,7 +60,44 @@ function type(text) {
   for (const c of Buffer.from(text)) Module._console_queue_char(c);
 }
 
+async function forward(ip, port) {
+  try {
+    await relay.waitForIP(ip);
+    const { host_port } = await relay.forwardLocal(ip, port);
+    const t = performance.now();
+    const res = await fetch(`http://127.0.0.1:${host_port}/version`);
+    const body = await res.json();
+    process.stderr.write(`[${stamp()}s] host -> guest ${ip}:${port}: HTTP ${res.status} ` +
+      `Docker ${body.Version} in ${Math.round(performance.now() - t)} ms\n`);
+  } catch (e) {
+    process.stderr.write(`[${stamp()}s] forward ${ip}:${port} failed: ${e.message}\n`);
+  }
+}
+
+// Guest NIC <-> rootlessRelay WebSocket, as lib/emulator-worker.mjs does.
+function Ethernet(url) {
+  this.socket = new WebSocket(url);
+  this.socket.binaryType = "arraybuffer";
+  this.socket.onopen = () => Module._net_set_carrier(1);
+  this.socket.onclose = () => Module._net_set_carrier(0);
+  this.socket.onmessage = (e) => {
+    if (e.data instanceof ArrayBuffer) {
+      const buf = new Uint8Array(e.data);
+      const p = Module._malloc(buf.length);
+      Module.HEAPU8.set(buf, p);
+      Module._net_write_packet(p, buf.length);
+      Module._free(p);
+    } else if (String(e.data).startsWith("ping:")) {
+      this.socket.send("pong:" + String(e.data).slice(5));
+    }
+  };
+}
+Ethernet.prototype.recv_packet = function (buf) {
+  if (this.socket.readyState === 1) this.socket.send(buf);
+};
+
 function finish(code) {
+  relay?.stop();
   if (!tty && line) process.stdout.write(`[${stamp()}s] ${line}\n`);
   if (process.stdin.isTTY) process.stdin.setRawMode(false);
   process.exit(code);
@@ -90,6 +135,7 @@ let fsReady = !netRootfs, runtimeReady = false;
 function startWhenReady() { if (fsReady && runtimeReady) tick(); }
 
 globalThis.Module = {
+  tdNetEnabled: !!relayLib,
   tdRootfsUrl: netRootfs ? NET_BASE : undefined,
   tdRootfsReady: () => { process.stderr.write(`[${stamp()}s] rootfs ready\n`); fsReady = true; startWhenReady(); },
   locateFile: (f) => path.resolve(build, f),
@@ -111,6 +157,10 @@ globalThis.Module = {
       });
     }
     process.stdout.on("resize", () => Module._console_resize_event());
+    if (relay) {
+      Module._net_set_carrier(0);
+      globalThis.net_state = new Ethernet(relay.wsUrl);
+    }
     runtimeReady = true;
     startWhenReady();
   }],
@@ -120,6 +170,14 @@ globalThis.Module = {
   printErr: (l) => process.stderr.write(`bochs: ${l}\n`),
 };
 
-const file = path.resolve(build, "bochs.js");
-Object.assign(globalThis, { require, __filename: file, __dirname: path.dirname(file) });
-vm.runInThisContext(fs.readFileSync(file, "utf8"), { filename: file });
+(async () => {
+  if (relayLib) {
+    const { Relay } = await import(relayLib);
+    relay = new Relay();
+    await relay.start();
+    process.stderr.write(`[${stamp()}s] relay ${relay.wsUrl}\n`);
+  }
+  const file = path.resolve(build, "bochs.js");
+  Object.assign(globalThis, { require, __filename: file, __dirname: path.dirname(file) });
+  vm.runInThisContext(fs.readFileSync(file, "utf8"), { filename: file });
+})();
