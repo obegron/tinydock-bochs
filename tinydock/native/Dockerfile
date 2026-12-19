@@ -1,6 +1,9 @@
 FROM ubuntu:22.04
-RUN apt-get update && apt-get install -y build-essential
-COPY kbase /Bochs
+RUN apt-get update && apt-get install -y build-essential git
+# Native reference: upstream Bochs at the commit our branch is based on (our
+# main.cc only builds for wasm). Build: docker build -t bochs-native tinydock/native
+ARG REF=24f988cf5
+RUN git clone https://github.com/bochs-emu/Bochs /Bochs && git -C /Bochs checkout $REF
 WORKDIR /Bochs/bochs
 RUN ./configure --enable-x86-64 --with-nogui --enable-pci --disable-logging \
     --disable-large-ramfile --disable-show-ips --disable-stats \
