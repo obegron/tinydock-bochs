@@ -184,6 +184,13 @@ long poll is completed after restore), and the build exports
 `_td_grow_heap` and `getWasmTableEntry`. Measured 2026-12-20: plain guest
 restore 0.5 s, Docker restore to API ready 0.57 s.
 
+RDRAND and RDSEED read the host's secure RNG on every instruction
+(`getentropy`, which Emscripten serves from Node's `crypto.randomFillSync`).
+Upstream Bochs used C `rand()` seeded with the time in seconds. That state
+lives in WASM memory, so every restore of one snapshot replayed the same
+values. Nothing is buffered, so a restore cannot replay host bytes. tinydock
+also reseeds the guest kernel RNG after each restore (`tdio reseed`).
+
 ## Known issues
 - The host-directory 9p (`wasi0`) reports host uid/gid and ignores chown.
 - The probe kernel uses the TSC clocksource, which in Bochs counts executed
