@@ -90,6 +90,15 @@ realtime timer is due. The host sleeps that long unless input, packets or an
 agent job arrive first. Stock Bochs steps a halted CPU 10 ticks at a time,
 which cost about a millisecond of host CPU per 10 ms of idle guest.
 
+Skipping ahead also skews the emulated time per real second that Bochs uses
+to schedule its realtime clock checks. A guest turning busy after an idle
+stretch, such as right after a snapshot restore, then got its next check
+too late. Its clock stalled for a few hundred milliseconds and caught up in
+a burst, which ran a restored PostgreSQL guest's clock ~6% fast for its
+first seconds. Since v0.4.1 the check runs at least every millisecond of
+emulated time. `_td_realtime_lag_usec()` reports how far the realtime
+timers lag host time.
+
 Fewer timers wake an idle guest. The build leaves out USB, because the
 i440fx chipset otherwise adds a PIIX3 UHCI controller that polls every
 millisecond. The headless devices handler runs every 10 ms instead of every

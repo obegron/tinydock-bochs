@@ -108,6 +108,8 @@ public:
   // Host microseconds until the next realtime timer is due. Zero or less
   // means the realtime timers lag host time and need the CPU to run.
   double realtime_wait_usec(void);
+  // Host microseconds the realtime timers have yet to catch up.
+  double realtime_lag_usec(void);
 #endif
 
   bx_virt_timer_c();

@@ -528,9 +528,19 @@ void bx_virt_timer_c::timer_handler(bool mode)
   last_usec=last_usec + usec_delta;
   bx_pc_system.deactivate_timer(s[1].system_timer_id);
   BX_ASSERT(s[1].virtual_next_event_time);
+#if defined(EMSCRIPTEN)
+  // tinydock: a halted CPU skips ahead to timer events, which can leave
+  // usec_per_second far too high when the guest turns busy. The next check
+  // would then be scheduled too late, the guest clock would stall and later
+  // catch up in a burst. Check at least every millisecond of emulated time.
+  bx_pc_system.activate_timer(s[1].system_timer_id,
+                              (Bit32u)BX_MIN(1000,BX_MAX(1,TICKS_TO_USEC(s[1].virtual_next_event_time))),
+                              0);
+#else
   bx_pc_system.activate_timer(s[1].system_timer_id,
                               (Bit32u)BX_MIN(0x7FFFFFFF,BX_MAX(1,TICKS_TO_USEC(s[1].virtual_next_event_time))),
                               0);
+#endif
 }
 
 #if defined(EMSCRIPTEN)
@@ -541,6 +551,13 @@ double bx_virt_timer_c::realtime_wait_usec(void)
     double(GET_VIRT_REALTIME64_USEC()) - double(last_real_time) - double(real_time_delay);
   return double(total_ticks) + double(s[1].virtual_next_event_time) - real;
 }
+
+double bx_virt_timer_c::realtime_lag_usec(void)
+{
+  return double(total_real_usec) + double(GET_VIRT_REALTIME64_USEC()) -
+    double(last_real_time) - double(real_time_delay) - double(total_ticks);
+}
+
 #endif
 
 void bx_virt_timer_c::pc_system_timer_handler_0(void* this_ptr)

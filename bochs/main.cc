@@ -23,6 +23,9 @@
 #include "param_names.h"
 #include "cpu/cpu.h"
 #include "iodev/iodev.h"
+#if defined(EMSCRIPTEN)
+#include "iodev/virt_timer.h"
+#endif
 #include "iodev/hdimage/hdimage.h"
 #if BX_NETWORKING
 #include "iodev/network/netmod.h"
@@ -1387,6 +1390,12 @@ extern "C" EMSCRIPTEN_KEEPALIVE int td_run(void)
 extern "C" EMSCRIPTEN_KEEPALIVE double td_idle_usec(void)
 {
   return bx_td_idle_usec;
+}
+
+// Diagnostics: how far the guest's realtime clock lags host time.
+extern "C" EMSCRIPTEN_KEEPALIVE double td_realtime_lag_usec(void)
+{
+  return bx_virt_timer.realtime_lag_usec();
 }
 #endif
 
