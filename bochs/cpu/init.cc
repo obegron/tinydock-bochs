@@ -62,8 +62,6 @@ BX_CPU_C::BX_CPU_C(unsigned id): bx_cpuid(id)
 #endif
 
   stats = NULL;
-
-  srand(time(NULL)); // initialize random generator for RDRAND/RDSEED
 }
 
 #if BX_CPU_LEVEL >= 4

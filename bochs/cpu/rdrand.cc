@@ -25,9 +25,18 @@
 #include "cpu.h"
 #define LOG_THIS BX_CPU_THIS_PTR
 
-#include <stdlib.h>
+#include <unistd.h>
 
-#define HW_RANDOM_GENERATOR_READY (1)
+// tinydock: take RDRAND/RDSEED values from the host's secure RNG (getentropy,
+// which Emscripten serves from crypto.getRandomValues). Upstream used C rand()
+// seeded with time(NULL), which is guessable, and whose state lives in WASM
+// memory, so every restore of a snapshot replayed the same values. Nothing
+// is buffered, for the same reason. On failure CF stays clear, which tells
+// the guest to retry, as real hardware does when it has no value ready.
+static bool host_random(void *buf, size_t len)
+{
+  return getentropy(buf, len) == 0;
+}
 
 void BX_CPP_AttrRegparmN(1) BX_CPU_C::RDRAND_Ew(bxInstruction_c *i)
 {
@@ -43,13 +52,10 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::RDRAND_Ew(bxInstruction_c *i)
 
   clearEFlagsOSZAPC();
 
-  if (HW_RANDOM_GENERATOR_READY) {
-    val_16 |= rand() & 0xff;  // hack using std C rand() function
-    val_16 <<= 8;
-    val_16 |= rand() & 0xff;
-
+  if (host_random(&val_16, sizeof(val_16)))
     assert_CF();
-  }
+  else
+    val_16 = 0;
 
   BX_WRITE_16BIT_REG(i->dst(), val_16);
 
@@ -70,17 +76,10 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::RDRAND_Ed(bxInstruction_c *i)
 
   clearEFlagsOSZAPC();
 
-  if (HW_RANDOM_GENERATOR_READY) {
-    val_32 |= rand() & 0xff;  // hack using std C rand() function
-    val_32 <<= 8;
-    val_32 |= rand() & 0xff;
-    val_32 <<= 8;
-    val_32 |= rand() & 0xff;
-    val_32 <<= 8;
-    val_32 |= rand() & 0xff;
-
+  if (host_random(&val_32, sizeof(val_32)))
     assert_CF();
-  }
+  else
+    val_32 = 0;
 
   BX_WRITE_32BIT_REGZ(i->dst(), val_32);
 
@@ -102,25 +101,10 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::RDRAND_Eq(bxInstruction_c *i)
 
   clearEFlagsOSZAPC();
 
-  if (HW_RANDOM_GENERATOR_READY) {
-    val_64 |= rand() & 0xff;  // hack using std C rand() function
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-
+  if (host_random(&val_64, sizeof(val_64)))
     assert_CF();
-  }
+  else
+    val_64 = 0;
 
   BX_WRITE_64BIT_REG(i->dst(), val_64);
 
@@ -142,13 +126,10 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::RDSEED_Ew(bxInstruction_c *i)
 
   clearEFlagsOSZAPC();
 
-  if (HW_RANDOM_GENERATOR_READY) {
-    val_16 |= rand() & 0xff;  // hack using std C rand() function
-    val_16 <<= 8;
-    val_16 |= rand() & 0xff;
-
+  if (host_random(&val_16, sizeof(val_16)))
     assert_CF();
-  }
+  else
+    val_16 = 0;
 
   BX_WRITE_16BIT_REG(i->dst(), val_16);
 
@@ -169,17 +150,10 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::RDSEED_Ed(bxInstruction_c *i)
 
   clearEFlagsOSZAPC();
 
-  if (HW_RANDOM_GENERATOR_READY) {
-    val_32 |= rand() & 0xff;  // hack using std C rand() function
-    val_32 <<= 8;
-    val_32 |= rand() & 0xff;
-    val_32 <<= 8;
-    val_32 |= rand() & 0xff;
-    val_32 <<= 8;
-    val_32 |= rand() & 0xff;
-
+  if (host_random(&val_32, sizeof(val_32)))
     assert_CF();
-  }
+  else
+    val_32 = 0;
 
   BX_WRITE_32BIT_REGZ(i->dst(), val_32);
 
@@ -201,25 +175,10 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::RDSEED_Eq(bxInstruction_c *i)
 
   clearEFlagsOSZAPC();
 
-  if (HW_RANDOM_GENERATOR_READY) {
-    val_64 |= rand() & 0xff;  // hack using std C rand() function
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-    val_64 <<= 8;
-    val_64 |= rand() & 0xff;
-
+  if (host_random(&val_64, sizeof(val_64)))
     assert_CF();
-  }
+  else
+    val_64 = 0;
 
   BX_WRITE_64BIT_REG(i->dst(), val_64);
 
