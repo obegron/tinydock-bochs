@@ -127,7 +127,8 @@ char *bochsrc_filename = NULL;
 size_t bx_get_timestamp(char *buffer)
 {
 #if VER_SVNFLAG == 1
-#ifdef __DATE__
+// Snapshot compatibility pins the WASM bytes, including any build banner.
+#if defined(__DATE__) && !defined(__EMSCRIPTEN__)
 #ifdef __TIME__
   sprintf(buffer, "Compiled on %s at %s", __DATE__, __TIME__);
 #else

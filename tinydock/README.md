@@ -13,6 +13,21 @@ Release archive (what tinydock downloads): `tinydock/release.sh VERSION`
 builds from a clean checkout and writes `tinydock-bochs-VERSION.tar.zst`
 with its sha256, plus the LGPL text and a source notice.
 
+Snapshots pin all five emulator files by content. The WASM build omits
+the compile date and time from the Bochs banner so rebuilding the same
+source with the same toolchain can reproduce those files. Changes to
+the compiler, build flags or base images can still change their hashes.
+Use the original release archive for snapshots made before this change.
+
+To check two uncached builds from the same clean checkout:
+
+```sh
+work=$(mktemp -d)
+docker build --no-cache -f tinydock/Dockerfile -o "$work/first" .
+docker build --no-cache -f tinydock/Dockerfile -o "$work/second" .
+diff -qr "$work/first" "$work/second"
+```
+
 ## Measurements (2026-12-19, 1 vCPU, wall clock)
 
 Probe: Linux 6.1, postgres:14-alpine, 4,000 rows in 200-row INSERTs
