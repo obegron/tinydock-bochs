@@ -81,6 +81,30 @@ entry points as the JSLinux emulator: `_console_queue_char(c)`,
 `_console_resize_event()`, plus `Module.tdConsoleWrite(bytes)` and
 `Module.tdConsoleSize() -> [cols, rows]`.
 
+### Idle
+
+A halted CPU skips straight to the next Bochs timer event while the realtime
+timers (PIT, RTC) lag host time. Once they have caught up, `_td_run()`
+returns 1 and `_td_idle_usec()` gives the host microseconds until the next
+realtime timer is due. The host sleeps that long unless input, packets or an
+agent job arrive first. Stock Bochs steps a halted CPU 10 ticks at a time,
+which cost about a millisecond of host CPU per 10 ms of idle guest.
+
+Fewer timers wake an idle guest. The build leaves out USB, because the
+i440fx chipset otherwise adds a PIIX3 UHCI controller that polls every
+millisecond. The headless devices handler runs every 10 ms instead of every
+millisecond. tinydock's bochsrc sets `keyboard: serial_delay=10000` because
+the guest has no PS/2 input, and the default 250 µs polls the 8042 controller
+4,000 times a second.
+
+Measured 2026-12-20 on a restored Alpine guest during a 10-second guest sleep,
+as host CPU for the whole Node process: 36–43% with a 1 ms host poll on
+v0.2.0, 24% with the 1–5 ms host back-off, and 16% with this build. A
+4,000-row PostgreSQL write is unchanged and the first query on a fresh
+connection takes about 85 ms instead of 100 ms. Most of the remaining idle
+work is the guest: the tinydock agent polls `/.fscmd` while its long poll is
+pending.
+
 ## Direct kernel boot
 
 `tinydock/direct/bochsrc` boots `tdboot.img` (built from `boot/boot.asm`)

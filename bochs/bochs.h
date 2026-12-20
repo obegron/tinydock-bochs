@@ -345,7 +345,13 @@ extern bool bx_gui_sighandler;
 
 // This value controls how often each I/O device's timer handler
 // gets called.  The timer is set up in iodev/devices.cc.
+#if defined(EMSCRIPTEN)
+// tinydock runs headless (nogui), so this only paces SIM->periodic() and
+// keyboard paste. A 1 ms period woke an idle guest's host 1,000 times a second.
+#define BX_IODEV_HANDLER_PERIOD 10000  // microseconds
+#else
 #define BX_IODEV_HANDLER_PERIOD 1000   // microseconds
+#endif
 
 #define BX_PATHNAME_LEN 512
 

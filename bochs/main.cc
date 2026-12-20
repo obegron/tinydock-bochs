@@ -1333,6 +1333,7 @@ bool load_and_init_display_lib(void)
 
 #if defined(EMSCRIPTEN)
 extern volatile bool bx_td_yield_request;
+extern double bx_td_idle_usec;
 #endif
 
 int start_loop(void)
@@ -1371,6 +1372,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE int td_grow_heap(double size)
 extern "C" EMSCRIPTEN_KEEPALIVE int td_run(void)
 {
   if (bx_pc_system.kill_bochs_request) return -1;
+  bx_td_idle_usec = 0;
   BX_CPU(0)->cpu_loop();
   bx_td_yield_request = false;
   if (bx_pc_system.kill_bochs_request) {
@@ -1378,6 +1380,13 @@ extern "C" EMSCRIPTEN_KEEPALIVE int td_run(void)
     return -1;
   }
   return BX_CPU(0)->activity_state != BX_CPU_C::BX_ACTIVITY_STATE_ACTIVE ? 1 : 0;
+}
+
+// After td_run() returns 1 (halted): host microseconds until the guest has
+// work again, unless input, packets or an agent job arrive first.
+extern "C" EMSCRIPTEN_KEEPALIVE double td_idle_usec(void)
+{
+  return bx_td_idle_usec;
 }
 #endif
 

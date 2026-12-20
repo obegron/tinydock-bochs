@@ -104,6 +104,12 @@ private:
 
 public:
 
+#if defined(EMSCRIPTEN)
+  // Host microseconds until the next realtime timer is due. Zero or less
+  // means the realtime timers lag host time and need the CPU to run.
+  double realtime_wait_usec(void);
+#endif
+
   bx_virt_timer_c();
   virtual ~bx_virt_timer_c() {}
 

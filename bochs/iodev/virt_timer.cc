@@ -533,6 +533,16 @@ void bx_virt_timer_c::timer_handler(bool mode)
                               0);
 }
 
+#if defined(EMSCRIPTEN)
+double bx_virt_timer_c::realtime_wait_usec(void)
+{
+  // Same accounting as timer_handler(1): total_ticks follows total_real_usec.
+  double real = double(total_real_usec) +
+    double(GET_VIRT_REALTIME64_USEC()) - double(last_real_time) - double(real_time_delay);
+  return double(total_ticks) + double(s[1].virtual_next_event_time) - real;
+}
+#endif
+
 void bx_virt_timer_c::pc_system_timer_handler_0(void* this_ptr)
 {
   ((bx_virt_timer_c *)this_ptr)->timer_handler(0);

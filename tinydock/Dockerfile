@@ -20,7 +20,7 @@ ARG TRACE_LINKING=no
 RUN CFLAGS="$OPT -DEMSCRIPTEN -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sTOTAL_MEMORY=67108864 -sNO_EXIT_RUNTIME=1 -sFORCE_FILESYSTEM=1 -D__GNU__" \
     CXXFLAGS="$CFLAGS" \
     LDFLAGS="$OPT -lnodefs.js --js-library=/Bochs/tinydock/td_lib.js -sEXPORTED_RUNTIME_METHODS=FS,ccall,cwrap,HEAPU8,getWasmTableEntry -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_emscripten_stack_get_current,__emscripten_stack_restore" \
-    emconfigure ./configure --host wasm32-unknown-emscripten --enable-x86-64 --with-nogui --enable-usb --enable-usb-ehci \
+    emconfigure ./configure --host wasm32-unknown-emscripten --enable-x86-64 --with-nogui \
     --disable-large-ramfile --disable-show-ips --disable-stats --disable-logging \
     --enable-repeat-speedups --enable-fast-function-calls --enable-trace-linking="$TRACE_LINKING" --enable-handlers-chaining --enable-avx > /configure.log 2>&1 \
  || { tail -30 /configure.log; exit 1; }

@@ -26,10 +26,17 @@
 
 #if defined(EMSCRIPTEN)
 extern volatile bool bx_td_yield_request;
+
+// Microseconds of host time until the next timer event, for the host to
+// sleep after td_run() returns halted. 0 means run again soon.
+double bx_td_idle_usec;
 #endif
 #define LOG_THIS BX_CPU_THIS_PTR
 
 #include "iodev/iodev.h"
+#if defined(EMSCRIPTEN)
+#include "iodev/virt_timer.h"
+#endif
 
 bool BX_CPU_C::handleWaitForEvent(void)
 {
@@ -107,9 +114,23 @@ bool BX_CPU_C::handleWaitForEvent(void)
     // Halted: give the host a chance to deliver input and packets.
     if (bx_td_yield_request)
       return 1; // Return to caller of cpu_loop.
-#endif
 
+    // Nothing changes before the next timer event, so jump straight to it
+    // while the realtime timers (PIT, RTC) lag host time. Once they have
+    // caught up, return, and the host sleeps for bx_td_idle_usec. Stepping
+    // 10 ticks at a time instead cost about a millisecond of host CPU per
+    // 10 ms of idle guest.
+    {
+      double wait = bx_virt_timer.realtime_wait_usec();
+      if (wait > 0) {
+        bx_td_idle_usec = wait;
+        return 1; // Return to caller of cpu_loop.
+      }
+      BX_TICKN(BX_MAX(1, bx_pc_system.getNumCpuTicksLeftNextEvent()));
+    }
+#else
     BX_TICKN(10); // when in HLT run time faster for single CPU
+#endif
   }
 
   return 0;

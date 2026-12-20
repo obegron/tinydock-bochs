@@ -8,6 +8,7 @@ floppya: 1_44=/pack/tdboot.img, status=inserted
 boot: floppy
 floppy_bootsig_check: disabled=0
 mouse: enabled=0
+keyboard: serial_delay=10000
 cpu: count=1, ips=200000000, model=corei7_haswell_4770, reset_on_triple_fault=0
 clock: sync=realtime, time0=utc
 display_library: nogui
