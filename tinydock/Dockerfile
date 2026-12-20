@@ -17,8 +17,10 @@ WORKDIR /Bochs/bochs
 ARG OPT="-Os -fwasm-exceptions -sSUPPORT_LONGJMP=wasm -mtail-call"
 # Linked dispatch requires -mtail-call and the musttail annotations in cpu.h.
 ARG TRACE_LINKING=yes
+ARG ICACHE_ENTRIES=262144
+ARG TRACE_STATS=0
 RUN CFLAGS="$OPT -DEMSCRIPTEN -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sTOTAL_MEMORY=67108864 -sNO_EXIT_RUNTIME=1 -sFORCE_FILESYSTEM=1 -D__GNU__" \
-    CXXFLAGS="$CFLAGS" \
+    CXXFLAGS="$CFLAGS -DTD_ICACHE_ENTRIES=$ICACHE_ENTRIES -DTD_TRACE_STATS=$TRACE_STATS" \
     LDFLAGS="$OPT -lnodefs.js --js-library=/Bochs/tinydock/td_lib.js -sEXPORTED_RUNTIME_METHODS=FS,ccall,cwrap,HEAPU8,getWasmTableEntry -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_emscripten_stack_get_current,__emscripten_stack_restore" \
     emconfigure ./configure --host wasm32-unknown-emscripten --enable-x86-64 --with-nogui \
     --disable-large-ramfile --disable-show-ips --disable-stats --disable-logging \

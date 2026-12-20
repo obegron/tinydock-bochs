@@ -101,7 +101,16 @@ BX_CPP_INLINE void bxPageWriteStampTable::resetWriteStamps(void)
 
 extern bxPageWriteStampTable pageWriteStampTable;
 
-#define BxICacheEntries (64  * 1024)  // Must be a power of 2.
+// The WASM build can trade a larger direct-mapped index for fewer
+// collisions. handleSMC scans an aligned 4 KiB page of entries.
+#ifdef TD_ICACHE_ENTRIES
+#if TD_ICACHE_ENTRIES < 4096 || (TD_ICACHE_ENTRIES & (TD_ICACHE_ENTRIES - 1))
+#error "TD_ICACHE_ENTRIES must be a power of two and at least 4096"
+#endif
+#define BxICacheEntries TD_ICACHE_ENTRIES
+#else
+#define BxICacheEntries (64 * 1024)
+#endif
 #define BxICacheMemPool (576 * 1024)
 
 struct bxICacheEntry_c

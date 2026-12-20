@@ -68,6 +68,35 @@ compares decompressed bytes with the original input. Snapshot capture and
 restore time are excluded. These short runs do not establish long-term
 stability across guests.
 
+### Decoded instruction cache and diagnostics
+
+The Docker build uses 262,144 direct-mapped entries for decoded traces.
+The old 65,536-entry index used only the low 16 bits of the physical
+address before applying the fetch mode mask. Code at addresses 64 KiB
+apart could evict the same slot. The larger index uses the low 18 bits.
+It adds 4.5 MiB per WASM CPU and leaves the decoded instruction pool,
+invalidation rules, chain depth limit and timer checks unchanged.
+Native builds retain the original size.
+
+To compare the smaller cache or collect counters, build separate images.
+
+```sh
+docker build --build-arg ICACHE_ENTRIES=65536 -f tinydock/Dockerfile -o tinydock/work/small .
+docker build --build-arg TRACE_STATS=1 -f tinydock/Dockerfile -o tinydock/work/stats .
+```
+
+`ICACHE_ENTRIES` must be a power of two, at least 4096. Use separate
+snapshots for each build. Leave counters off when timing workloads.
+
+With `TRACE_STATS=1`, call `Module._td_trace_stats()` between slices to
+get the byte offset of ten cumulative unsigned 64-bit counters in WASM
+memory. The order is CPU-loop dispatches, CPU-loop instruction cache
+misses, link attempts, direct hits, relinks, link misses, asynchronous
+event exits, depth exits, timer exits and link prefetches. Read a fresh
+view after memory growth. Subtract the starting values on restore because
+the snapshot includes the counters. Tinydock's `tools/bochs-traces.cjs`
+preload samples these values during restored guest workloads.
+
 ## Run
 
     node tinydock/run.cjs tinydock/out PACK_DIR [ROOTFS_DIR]

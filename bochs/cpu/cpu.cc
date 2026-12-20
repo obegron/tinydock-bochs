@@ -58,6 +58,21 @@ bool resumed = false;
 // event loop at the next trace boundary; td_run() resumes it.
 volatile bool bx_td_yield_request = false;
 
+#if defined(__EMSCRIPTEN__) && TD_TRACE_STATS
+#include <emscripten/emscripten.h>
+// Diagnostic ABI in WASM memory. Read between slices and subtract the
+// starting values because snapshots also preserve these counters.
+namespace {
+enum { Dispatch, LookupMiss, LinkAttempt, LinkedHit, Relink, LinkMiss,
+       LinkEvent, LinkDepth, LinkTimer, LinkPrefetch, TraceCounterCount };
+Bit64u counters[TraceCounterCount];
+}
+extern "C" EMSCRIPTEN_KEEPALIVE Bit64u *td_trace_stats() { return counters; }
+#define TD_COUNT(id) (++counters[id])
+#else
+#define TD_COUNT(id) ((void)0)
+#endif
+
 int BX_CPU_C::cpu_loop(void)
 {
   // jmp_buf_env.state = 0;
@@ -121,6 +136,7 @@ int BX_CPU_C::cpu_loop(void)
 
 #if BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS
     for(;;) {
+      TD_COUNT(Dispatch);
       // want to allow changing of the instruction inside instrumentation callback
       BX_INSTR_BEFORE_EXECUTION(BX_CPU_ID, i);
       RIP += i->ilen();
@@ -247,6 +263,7 @@ bxICacheEntry_c* BX_CPU_C::getICacheEntry(void)
   {
     // iCache miss. No validated instruction with matching fetch parameters
     // is in the iCache.
+    TD_COUNT(LookupMiss);
     INC_ICACHE_STAT(iCacheMisses);
     entry = serveICacheMiss((Bit32u) eipBiased, pAddr);
   }
@@ -282,25 +299,30 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::linkTrace(bxInstruction_c *i)
   // (could happen with badly compiled instruction handlers)
   static Bit32u linkDepth = 0;
 
+  TD_COUNT(LinkAttempt);
   if (BX_CPU_THIS_PTR async_event || ++linkDepth > BX_HANDLERS_CHAINING_MAX_DEPTH) {
+    TD_COUNT(BX_CPU_THIS_PTR async_event ? LinkEvent : LinkDepth);
     linkDepth = 0;
     return;
   }
 
   Bit32u delta = (Bit32u) (BX_CPU_THIS_PTR icount - BX_CPU_THIS_PTR icount_last_sync);
   if(delta >= bx_pc_system.getNumCpuTicksLeftNextEvent()) {
+    TD_COUNT(LinkTimer);
     linkDepth = 0;
     return;
   }
 
   bxInstruction_c *next = i->getNextTrace(BX_CPU_THIS_PTR iCache.traceLinkTimeStamp);
   if (next) {
+    TD_COUNT(LinkedHit);
     BX_EXECUTE_INSTRUCTION(next);
     return;
   }
 
   bx_address eipBiased = RIP + BX_CPU_THIS_PTR eipPageBias;
   if (eipBiased >= BX_CPU_THIS_PTR eipPageWindowSize) {
+    TD_COUNT(LinkPrefetch);
     prefetch();
     eipBiased = RIP + BX_CPU_THIS_PTR eipPageBias;
   }
@@ -312,10 +334,12 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::linkTrace(bxInstruction_c *i)
 
   if (entry != NULL) // link traces - handle only hit cases
   {
+    TD_COUNT(Relink);
     i->setNextTrace(entry->i, BX_CPU_THIS_PTR iCache.traceLinkTimeStamp);
     i = entry->i;
     BX_EXECUTE_INSTRUCTION(i);
   }
+  TD_COUNT(LinkMiss);
 }
 
 #endif
