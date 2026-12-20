@@ -5693,10 +5693,21 @@ class bxInstruction_c;
   BX_CPU_THIS_PTR icount++;                            \
 }
 
+// Linked traces can chain hundreds of indirect calls. With Emscripten,
+// -mtail-call alone still leaves most handlers growing the WASM stack.
+// Require a tail call both within traces and when entering linkTrace.
+#if defined(__EMSCRIPTEN__) && BX_ENABLE_TRACE_LINKING
+#  define BX_HANDLER_TAIL [[clang::musttail]]
+#  define BX_CHAIN_TRACE(i) [[clang::musttail]] return linkTrace(i)
+#else
+#  define BX_HANDLER_TAIL
+#  define BX_CHAIN_TRACE(i) linkTrace(i)
+#endif
+
 #define BX_EXECUTE_INSTRUCTION(i) {                    \
   BX_INSTR_BEFORE_EXECUTION(BX_CPU_ID, (i));           \
   RIP += (i)->ilen();                                  \
-  return BX_CPU_CALL_METHOD(i->execute1, (i));         \
+  BX_HANDLER_TAIL return BX_CPU_CALL_METHOD(i->execute1, (i)); \
 }
 
 #define BX_NEXT_TRACE(i) {                             \
@@ -5710,7 +5721,7 @@ class bxInstruction_c;
 
 #define BX_LINK_TRACE(i) {                             \
   BX_COMMIT_INSTRUCTION(i);                            \
-  linkTrace(i);                                        \
+  BX_CHAIN_TRACE(i);                                   \
   return;                                              \
 }
 

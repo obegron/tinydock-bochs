@@ -1,7 +1,7 @@
 # tinydock-bochs
 
-Bochs x86_64 built to WebAssembly for Node.js, as an open replacement for the
-closed JSLinux emulator tinydock uses. Branch `tinydock` starts from
+Bochs x86_64 built to WebAssembly for Node.js, the default emulator in
+tinydock's development branch. Branch `tinydock` starts from
 ktock/Bochs a88d1f687 (container2wasm), which ports TinyEMU's MIT VirtIO
 devices (9p, console, net) into Bochs. Bochs is LGPL-2.1.
 
@@ -30,9 +30,37 @@ guest timings by host-stamped markers.
 | -O3 -flto instead                       | 2.6 s          | 6.3 s      |
 
 Native Bochs: 1.55 s / 3.5 s; with trace linking 1.15 s / 2.87 s. Bochs 3.1
-natively is ~6% faster than the 2023 base. In wasm, trace linking overflows
-the stack (handlers rarely compile to `return_call`), and with a bigger stack
-or a lower link cap it gives nothing.
+natively is ~6% faster than the 2023 base. The original WASM build overflowed
+the stack with trace linking. Raising the stack size or lowering the link
+limit gave no speedup.
+
+## Experimental trace linking
+
+    docker build --build-arg TRACE_LINKING=yes -f tinydock/Dockerfile -o tinydock/out .
+
+The default remains `TRACE_LINKING=no`. The experiment uses Clang's
+`musttail` attribute for the next instruction and for the call into
+`linkTrace`. The ordinary `-mtail-call` build emitted 36 indirect tail-call
+sites. With linking and both annotations the count was 1,725. Keep
+`-mtail-call` enabled and preserve the matching handler signatures.
+
+To compare against the cached release, run the following from the tinydock
+checkout with a local guest image. Each build requires its own snapshots.
+
+    node tools/bochs-cpu.mjs ../tinydock-bochs/tinydock/out
+
+Use a launcher that adds `noapictimer` to the Linux kernel command line.
+Linux can otherwise calibrate the local APIC timer against emulated
+instructions. An idle guest then ran a four-second sleep in 0.77 s. The
+host-synchronized PIT took 4.1 s. Recreate any affected snapshots after
+changing the boot parameters.
+
+On Node 26.15.1, four alternating pairs of Alpine restores gave median
+times of 1,205 → 1,009 ms for an awk arithmetic loop and 282 → 240 ms for
+gzip on 512 KiB of zeros. The tool checks the arithmetic result and
+compares decompressed bytes with the original input. Snapshot capture and
+restore time are excluded. These short runs do not establish long-term
+stability across guests.
 
 ## Run
 
