@@ -376,7 +376,8 @@ public:
     Bit32u next_cap_offset;
   } s;
   int get_desc_rw_size(int *pread_size, int *pwrite_size, int queue_idx, int desc_idx);
-  void queue_notify(int queue_idx); // also re-run after an async 9p open
+  virtual unsigned queue_count() const { return MAX_QUEUE; }
+  virtual void queue_notify(int queue_idx); // also re-run after an async 9p open
 
 private:
   bool mem_read(bx_phy_address addr, unsigned len, void *data);

@@ -1066,6 +1066,9 @@ plugin_t bx_builtin_plugins[] = {
   BUILTIN_OPTPCI_PLUGIN_ENTRY(packVirtio9p),
   BUILTIN_OPTPCI_PLUGIN_ENTRY(stdioVirtioConsole),
   BUILTIN_OPTPCI_PLUGIN_ENTRY(socketVirtioNet),
+#ifdef EMSCRIPTEN
+  BUILTIN_OPTPCI_PLUGIN_ENTRY(tdVirtioBlk),
+#endif
 #if BX_SUPPORT_SOUNDLOW
   BUILTIN_SND_PLUGIN_ENTRY(dummy),
   BUILTIN_SND_PLUGIN_ENTRY(file),

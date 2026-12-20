@@ -1589,6 +1589,10 @@ int bx_virtio_ctrl_c::virtio_memcpy_to_ram(virtio_phys_addr_t addr,  Bit8u *buf,
   return 0;
 }
 
+#ifdef EMSCRIPTEN
+#include "td_block.inc"
+#endif
+
 int bx_virtio_ctrl_c::get_desc(VIRTIODesc *desc, int queue_idx, int desc_idx)
 {
   QueueState *qs = &(BX_VIRTIO_THIS s.queue[queue_idx]);
@@ -1938,13 +1942,13 @@ bool bx_virtio_ctrl_c::mem_read(bx_phy_address addr, unsigned len, void *data)
         } else if (len == 2) {
             switch(offset) {
             case VIRTIO_PCI_NUM_QUEUES:
-                val = MAX_QUEUE_NUM;
+                val = queue_count();
                 break;
             case VIRTIO_PCI_QUEUE_SEL:
                 val = BX_VIRTIO_THIS s.queue_sel;
                 break;
             case VIRTIO_PCI_QUEUE_SIZE:
-                val = BX_VIRTIO_THIS s.queue[BX_VIRTIO_THIS s.queue_sel].num;
+                val = s.queue_sel < queue_count() ? s.queue[s.queue_sel].num : 0;
                 break;
             case VIRTIO_PCI_QUEUE_ENABLE:
                 val = BX_VIRTIO_THIS s.queue[BX_VIRTIO_THIS s.queue_sel].ready;

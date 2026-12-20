@@ -497,6 +497,9 @@ PLUGIN_ENTRY_FOR_MODULE(mapdirVirtio9p);
 PLUGIN_ENTRY_FOR_MODULE(packVirtio9p);
 PLUGIN_ENTRY_FOR_MODULE(stdioVirtioConsole);
 PLUGIN_ENTRY_FOR_MODULE(socketVirtioNet);
+#ifdef EMSCRIPTEN
+PLUGIN_ENTRY_FOR_MODULE(tdVirtioBlk);
+#endif
 #endif
 
 #ifdef __cplusplus

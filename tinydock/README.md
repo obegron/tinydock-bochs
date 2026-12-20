@@ -259,3 +259,23 @@ also reseeds the guest kernel RNG after each restore (`tdio reseed`).
   `tsc=unstable` (jiffies), and with `clock: sync=realtime` its clock tracks
   host time (20 s sleep and 42 s busy loop both within 0.1 s). With
   `time0=utc` the date is ~12 s ahead after boot; tinydock's agent resyncs.
+
+## Experimental virtio-blk
+
+Set `Module.tdDisk = { size, request }` before boot to attach one PCI
+virtio-blk device. Omit it for diskless guests and snapshots.
+`Module._td_block_abi()` returns 1. The host supplies the size in bytes
+and a synchronous `request(type, offset, bytes)` callback. Offset is a
+byte offset. Fill the Uint8Array for reads (0), consume it for writes (1)
+and flush prior writes for flush (4). The buffer belongs to WASM and is
+valid only during the call. Return 0 for success, 1 for an I/O failure
+or 2 for an unsupported operation.
+
+The single split queue allows 16 descriptors including a separate header
+and status byte, with up to 64 KiB per payload segment. Transfers run in
+order. The Node host must enforce capacity and propagate file errors.
+The machine state does not include the contents of the external disk.
+
+In a matching tinydock checkout with a rebuilt guest and
+`TINYDOCK_BOCHS_DIR` pointing to this build, run
+`node tools/smoke.mjs dist --cross-disk` to check both NBD and virtio.

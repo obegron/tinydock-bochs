@@ -27,6 +27,7 @@
 
 #if defined(EMSCRIPTEN)
 extern "C" int td_net_enabled(void); // tinydock/td_lib.js
+extern "C" double td_disk_size(void);
 #endif
 #include "gui/keymap.h"
 #include "instrument.h"
@@ -373,6 +374,9 @@ void bx_devices_c::init(BX_MEM_C *newmem)
   if (td_net_enabled())
 #endif
   PLUG_load_plugin(socketVirtioNet, PLUGTYPE_STANDARD);
+#ifdef EMSCRIPTEN
+  if (td_disk_size() > 0) PLUG_load_plugin(tdVirtioBlk, PLUGTYPE_STANDARD);
+#endif
 #endif
   bx_init_plugins();
 
