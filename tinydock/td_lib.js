@@ -3,10 +3,20 @@
 // host provides (tinydock's emulator worker installs an XHR that serves the
 // dist directory and the /.fscmd agent channel).
 addToLibrary({
+  // Monotonic host time in ms for Bochs's realtime sync (osdep.cc). A
+  // snapshot restore replaces Module.tdNow to continue the captured clock.
+  td_now: function () {
+    return Module.tdNow ? Module.tdNow() : performance.now();
+  },
   emscripten_async_wget3_data__deps: ['$getWasmTableEntry', '$UTF8ToString', 'malloc', 'free'],
   emscripten_async_wget3_data: function (url, request, user, password, post_data, post_data_len,
                                          arg, free_, onload, onerror, onprogress) {
     const _url = UTF8ToString(url), _request = UTF8ToString(request);
+    // Pending requests, by handle: a snapshot capture needs to see them and
+    // complete the agent's long poll after a restore (Module.tdRequests).
+    const requests = Module.tdRequests ??= new Map();
+    const handle = Module.tdNextRequest = (Module.tdNextRequest || 0) + 1;
+    requests.set(handle, { url: _url, arg, onload, onerror, free: free_ });
     const http = new XMLHttpRequest();
     http.open(_request, _url, true);
     http.responseType = 'arraybuffer';
@@ -14,13 +24,17 @@ addToLibrary({
       http.setRequestHeader('Authorization',
         'Basic ' + btoa(UTF8ToString(user) + ':' + (password ? UTF8ToString(password) : '')));
     }
-    const fail = () => { if (onerror) getWasmTableEntry(onerror)(0, arg, http.status, 0); };
+    const fail = () => {
+      if (!requests.delete(handle)) return;
+      if (onerror) getWasmTableEntry(onerror)(handle, arg, http.status, 0);
+    };
     http.onload = () => {
       if (http.status == 200 || _url.substr(0, 4).toLowerCase() != 'http') {
+        if (!requests.delete(handle)) return;
         const data = new Uint8Array(http.response);
         const buf = _malloc(data.length);
         HEAPU8.set(data, buf);
-        if (onload) getWasmTableEntry(onload)(0, arg, buf, data.length);
+        if (onload) getWasmTableEntry(onload)(handle, arg, buf, data.length);
         if (free_) _free(buf);
       } else {
         fail();
@@ -33,7 +47,7 @@ addToLibrary({
     } else {
       http.send(null);
     }
-    return 0;
+    return handle;
   },
   // Root filesystem URL (malloc'd, or 0) and readiness, for wasm.cc.
   td_rootfs_url__deps: ['$stringToNewUTF8'],

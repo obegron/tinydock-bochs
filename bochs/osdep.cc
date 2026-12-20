@@ -364,6 +364,14 @@ Bit64u bx_get_realtime64_usec(void)
     (new_bottom          & BX_CONST64(0x00000000FFFFFFFF));
   return interim_realtime64*(BX_CONST64(1000));
 }
+#elif defined(EMSCRIPTEN)
+// tinydock: the host's monotonic clock (Module.tdNow, in ms), which a
+// snapshot restore resumes where the capture stopped.
+extern "C" double td_now(void); // tinydock/td_lib.js
+Bit64u bx_get_realtime64_usec(void)
+{
+  return (Bit64u)(td_now() * 1000.0);
+}
 #elif BX_HAVE_GETTIMEOFDAY
 Bit64u bx_get_realtime64_usec(void)
 {

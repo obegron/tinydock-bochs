@@ -94,6 +94,18 @@ banner 8.7 s (~7 s of it BIOS and GRUB), Docker API ready 28.2 s. Bellard's
 emulator: shell ~4 s, Docker ready ~26 s. Before (host-directory rootfs):
 `docker load` of alpine 6.7 s, `docker run --rm alpine echo` 7–8 s.
 
+## Snapshots
+
+tinydock's Bochs adapter (`lib/snapshot/bochs.mjs` there) captures between
+`td_run()` slices, when the C stack is unwound. Everything but a little host
+state is in WASM memory. The hooks for that state: realtime sync reads
+`Module.tdNow()` (`td_now`, so a restore continues the clock),
+`Module.tdRequests` lists pending fetches with their callbacks (the agent's
+long poll is completed after restore), and the build exports
+`_emscripten_stack_get_current`, `__emscripten_stack_restore`,
+`_td_grow_heap` and `getWasmTableEntry`. Measured 2026-12-20: plain guest
+restore 0.5 s, Docker restore to API ready 0.57 s.
+
 ## Known issues
 - The host-directory 9p (`wasi0`) reports host uid/gid and ignores chown.
 - The probe kernel uses the TSC clocksource, which in Bochs counts executed

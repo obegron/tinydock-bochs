@@ -38,6 +38,7 @@
 #include "wasm.h"
 #if defined(EMSCRIPTEN)
 #include <emscripten.h>
+#include <emscripten/heap.h>
 #endif
 #endif
 
@@ -1358,6 +1359,12 @@ int start_loop(void)
 }
 
 #if defined(EMSCRIPTEN)
+// Snapshot restore: grow the heap to the captured size before decoding it.
+extern "C" EMSCRIPTEN_KEEPALIVE int td_grow_heap(double size)
+{
+  return emscripten_resize_heap((size_t)size) ? 1 : 0;
+}
+
 // Run the guest for one slice (~10 ms of emulated time, or until the CPU
 // halts). Returns 0 while running, 1 if the CPU is halted waiting for an
 // interrupt, -1 once Bochs has shut down.
