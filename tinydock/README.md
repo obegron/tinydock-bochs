@@ -34,20 +34,26 @@ natively is ~6% faster than the 2023 base. The original WASM build overflowed
 the stack with trace linking. Raising the stack size or lowering the link
 limit gave no speedup.
 
-## Experimental trace linking
+## Trace linking
 
-    docker build --build-arg TRACE_LINKING=yes -f tinydock/Dockerfile -o tinydock/out .
+From v0.5.0 the Docker build enables trace linking by default. To compare
+with unlinked dispatch, build into a separate directory.
 
-The default remains `TRACE_LINKING=no`. The experiment uses Clang's
-`musttail` attribute for the next instruction and for the call into
+    docker build --build-arg TRACE_LINKING=no -f tinydock/Dockerfile -o tinydock/unlinked .
+
+Existing snapshots pin the exact build. To restore a v0.4.1 snapshot,
+point `TINYDOCK_BOCHS_DIR` at the original v0.4.1 files and retain the
+matching guest image. Capture a fresh snapshot to use the linked build.
+
+The linked build uses Clang's `musttail` attribute for the next instruction and for the call into
 `linkTrace`. The ordinary `-mtail-call` build emitted 36 indirect tail-call
 sites. With linking and both annotations the count was 1,725. Keep
 `-mtail-call` enabled and preserve the matching handler signatures.
 
-To compare against the cached release, run the following from the tinydock
-checkout with a local guest image. Each build requires its own snapshots.
+To compare linked and unlinked builds, run the following from the tinydock
+checkout with a local guest image. The tool captures each build separately.
 
-    node tools/bochs-cpu.mjs ../tinydock-bochs/tinydock/out
+    node tools/bochs-cpu.mjs ../tinydock-bochs/tinydock/out ../tinydock-bochs/tinydock/unlinked
 
 Use a launcher that adds `noapictimer` to the Linux kernel command line.
 Linux can otherwise calibrate the local APIC timer against emulated
