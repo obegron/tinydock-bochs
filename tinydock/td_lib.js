@@ -45,6 +45,20 @@ addToLibrary({
   td_net_send: function (buf, len) {
     if (typeof net_state == 'object' && net_state) net_state.recv_packet(HEAPU8.subarray(buf, buf + len));
   },
+  // Direct kernel boot (wasm.cc): bzImage bytes and boot line from the host.
+  td_kernel_image__deps: ['malloc'],
+  td_kernel_image: function (lenp) {
+    const k = Module.tdKernel;
+    if (!k) return 0;
+    const p = _malloc(k.length);
+    HEAPU8.set(k, p);
+    HEAP32[lenp >> 2] = k.length;
+    return p;
+  },
+  td_kernel_cmdline__deps: ['$stringToNewUTF8'],
+  td_kernel_cmdline: function () {
+    return stringToNewUTF8(Module.tdCmdline || '');
+  },
   td_net_enabled: function () {
     return Module.tdNetEnabled ? 1 : 0;
   },

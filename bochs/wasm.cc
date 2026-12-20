@@ -157,6 +157,10 @@ char init_str_buf[INIT_STR_POS_MAX];
 extern volatile bool bx_td_yield_request;
 static void td_yield_handler(void *) { bx_td_yield_request = true; }
 
+#define TD_BOOT_PORT 0x0a7d // direct kernel boot, see td_load_linux()
+static void td_boot_write(void *this_ptr, Bit32u address, Bit32u value, unsigned io_len);
+static Bit32u td_boot_read(void *this_ptr, Bit32u address, unsigned io_len);
+
 // tinydock host console: output goes to Module.tdConsoleWrite, input comes
 // from console_queue_char(), the size from Module.tdConsoleSize. Same entry
 // points as the JSLinux emulator, so the host glue can drive either.
@@ -2947,8 +2951,84 @@ void bx_virtio_console_ctrl_c::init()
 #if defined(EMSCRIPTEN)
   // Return to the host event loop every 10 ms of emulated time.
   bx_pc_system.register_timer(this, td_yield_handler, 10000, true, true, "tinydock.yield");
+  DEV_register_iowrite_handler(this, td_boot_write, TD_BOOT_PORT, "tinydock boot", 1);
+  DEV_register_ioread_handler(this, td_boot_read, TD_BOOT_PORT, "tinydock boot", 1);
 #endif
 }
+
+#if defined(EMSCRIPTEN)
+/////////////////////////////////////////////////////////////////////////
+// tinydock direct kernel boot
+//
+// The BIOS still runs POST (PCI resources and IRQ routing, the e820 map),
+// then boots tinydock/boot/boot.asm, which writes TD_BOOT_PORT. We copy the
+// host's bzImage (Module.tdKernel) and boot line (Module.tdCmdline) into
+// RAM as a Linux boot loader would (boot protocol >= 2.02): real-mode setup
+// at 0x90000, protected-mode kernel at 1 MiB, boot line at 0x9e000. The boot
+// sector then jumps to the setup code at 0x9020:0. Reading the port returns
+// 0 on success. This replaces GRUB reading the kernel from an emulated CD.
+/////////////////////////////////////////////////////////////////////////
+extern "C" uint8_t *td_kernel_image(int *len); // td_lib.js (malloc'd)
+extern "C" char *td_kernel_cmdline(void);
+
+static Bit8u td_boot_status = 0xff;
+
+static void td_ram_write(Bit32u addr, Bit8u *p, Bit32u n)
+{
+  while (n) {
+    Bit32u chunk = 4096 - (addr & 4095);
+    if (chunk > n) chunk = n;
+    DEV_MEM_WRITE_PHYSICAL_DMA(addr, chunk, p);
+    addr += chunk; p += chunk; n -= chunk;
+  }
+}
+
+static int td_load_linux()
+{
+  int len = 0;
+  Bit8u *k = td_kernel_image(&len);
+  if (!k) { printf("tinydock boot: no kernel (Module.tdKernel)\n"); return -1; }
+  if (len < 0x1000 || memcmp(k + 0x202, "HdrS", 4) != 0 ||
+      (k[0x206] | (k[0x207] << 8)) < 0x0202) {
+    printf("tinydock boot: not a bzImage with boot protocol >= 2.02\n");
+    free(k);
+    return -1;
+  }
+  unsigned setup_sects = k[0x1f1] ? k[0x1f1] : 4;
+  Bit32u setup_size = (setup_sects + 1) * 512;
+  Bit32u cmdline_max = (k[0x206] | (k[0x207] << 8)) >= 0x0206 ?
+    (k[0x238] | (k[0x239] << 8) | (k[0x23a] << 16) | ((Bit32u)k[0x23b] << 24)) : 255;
+  if (cmdline_max > 0x1fff) cmdline_max = 0x1fff; // below 0xa0000
+  k[0x1fa] = 0xff; k[0x1fb] = 0xff;     // vid_mode: normal
+  k[0x210] = 0xff;                      // type_of_loader: undefined
+  k[0x211] |= 0x80;                     // loadflags: CAN_USE_HEAP
+  k[0x224] = 0x00; k[0x225] = 0xde;     // heap_end_ptr: 0xde00
+  k[0x228] = 0x00; k[0x229] = 0xe0; k[0x22a] = 0x09; k[0x22b] = 0x00; // cmd_line_ptr 0x9e000
+  memset(k + 0x218, 0, 8);              // no initrd
+  td_ram_write(0x90000, k, setup_size);
+  td_ram_write(0x100000, k + setup_size, len - setup_size);
+  char *cmd = td_kernel_cmdline();
+  Bit8u line[0x2000];
+  size_t n = cmd ? strlen(cmd) : 0;
+  if (n > cmdline_max) n = cmdline_max;
+  memcpy(line, cmd ? cmd : "", n);
+  line[n] = 0;
+  td_ram_write(0x9e000, line, n + 1);
+  free(cmd);
+  free(k);
+  return 0;
+}
+
+static void td_boot_write(void *this_ptr, Bit32u address, Bit32u value, unsigned io_len)
+{
+  td_boot_status = td_load_linux() == 0 ? 0 : 1;
+}
+
+static Bit32u td_boot_read(void *this_ptr, Bit32u address, unsigned io_len)
+{
+  return td_boot_status;
+}
+#endif
 
 void bx_virtio_console_ctrl_c::wake_rx()
 {

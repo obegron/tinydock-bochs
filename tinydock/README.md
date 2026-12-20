@@ -49,6 +49,17 @@ entry points as the JSLinux emulator: `_console_queue_char(c)`,
 `_console_resize_event()`, plus `Module.tdConsoleWrite(bytes)` and
 `Module.tdConsoleSize() -> [cols, rows]`.
 
+## Direct kernel boot
+
+`tinydock/direct/bochsrc` boots `tdboot.img` (built from `boot/boot.asm`)
+after BIOS POST. Its boot sector writes port 0x0a7d, and Bochs copies
+`Module.tdKernel` (bzImage bytes) and `Module.tdCmdline` into RAM as a Linux
+boot loader would (`td_load_linux` in `bochs/wasm.cc`), then the sector
+enters the kernel's setup code. The BIOS still assigns PCI resources and IRQ
+routing and provides the e820 map. With tinydock's dist: banner 6.9 s,
+Docker API ready 25.9 s (GRUB from a CD: 9.2 s and 28.2 s; JSLinux ~4 s and
+~26 s). `run.cjs --kernel FILE --cmdline LINE`.
+
 ## Root filesystem
 
 With `Module.tdRootfsUrl` set, the root 9p device (tag `root`) serves the

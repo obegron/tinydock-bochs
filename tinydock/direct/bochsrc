@@ -1,0 +1,18 @@
+# Direct kernel boot: BIOS POST, then tdboot.img's boot sector asks Bochs to
+# copy Module.tdKernel into RAM (no GRUB, no CD). Root on fs_net (tag root).
+megs: 1024
+romimage: file=/pack/BIOS-bochs-latest
+vgaromimage: file=/pack/VGABIOS-lgpl-latest
+pci: enabled=1, chipset=i440fx
+floppya: 1_44=/pack/tdboot.img, status=inserted
+boot: floppy
+floppy_bootsig_check: disabled=0
+mouse: enabled=0
+cpu: count=1, ips=200000000, model=corei7_haswell_4770, reset_on_triple_fault=0
+clock: sync=realtime, time0=utc
+display_library: nogui
+vga: extension=none, update_freq=1
+com1: enabled=0
+log: /dev/null
+panic: action=fatal
+error: action=report

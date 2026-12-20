@@ -13,6 +13,9 @@
 // --after/--send pairs type CMD once TEXT has appeared on the console.
 // QDONE on the console, or Ctrl-] on a TTY, ends the run.
 //
+// --kernel BZIMAGE --cmdline LINE: direct kernel boot (with a bochsrc that
+// boots tdboot.img, see tinydock/direct/bochsrc) instead of GRUB.
+//
 // --relay RELAY_MJS: start tinydock's rootlessRelay (lib/relay.mjs) and
 // connect the guest NIC to it as tinydock does. A console line
 // "QFWD <guest-ip> <port>" forwards that guest port to the host and prints
@@ -23,12 +26,14 @@ const vm = require("node:vm");
 
 const args = process.argv.slice(2);
 const positional = [], script = [];
-let netRootfs = null, relayLib = null, relay = null;
+let netRootfs = null, relayLib = null, relay = null, kernel = null, cmdline = "";
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--after") script.push({ after: args[++i], send: null });
   else if (args[i] === "--send") script[script.length - 1].send = args[++i];
   else if (args[i] === "--net-rootfs") netRootfs = path.resolve(args[++i]);
   else if (args[i] === "--relay") relayLib = path.resolve(args[++i]);
+  else if (args[i] === "--kernel") kernel = fs.readFileSync(args[++i]);
+  else if (args[i] === "--cmdline") cmdline = args[++i];
   else positional.push(args[i]);
 }
 const [build, pack, rootfs] = positional;
@@ -136,6 +141,8 @@ function startWhenReady() { if (fsReady && runtimeReady) tick(); }
 
 globalThis.Module = {
   tdNetEnabled: !!relayLib,
+  tdKernel: kernel,
+  tdCmdline: cmdline,
   tdRootfsUrl: netRootfs ? NET_BASE : undefined,
   tdRootfsReady: () => { process.stderr.write(`[${stamp()}s] rootfs ready\n`); fsReady = true; startWhenReady(); },
   locateFile: (f) => path.resolve(build, f),

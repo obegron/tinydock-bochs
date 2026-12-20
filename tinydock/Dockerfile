@@ -1,5 +1,13 @@
 # Build Bochs for Node.js (emscripten). Context: the repository root.
 #   docker build -f tinydock/Dockerfile -o tinydock/out .
+FROM alpine:3 AS boot
+RUN apk add --no-cache nasm
+COPY tinydock/boot/boot.asm /
+# A 1.44 MB floppy whose boot sector loads the kernel (see boot.asm).
+RUN nasm -f bin -o /boot.bin /boot.asm && \
+    dd if=/dev/zero of=/tdboot.img bs=512 count=2880 2>/dev/null && \
+    dd if=/boot.bin of=/tdboot.img conv=notrunc 2>/dev/null
+
 FROM emscripten/emsdk:4.0.10 AS build
 COPY . /Bochs
 WORKDIR /Bochs/bochs
@@ -19,3 +27,4 @@ RUN emmake make -j$(nproc) bochs > /make.log 2>&1 \
 RUN mkdir /out && cp bochs /out/bochs.js && cp bochs.wasm /out/ && cp bios/BIOS-bochs-latest bios/VGABIOS-lgpl-latest /out/
 FROM scratch
 COPY --from=build /out/ /
+COPY --from=boot /tdboot.img /
