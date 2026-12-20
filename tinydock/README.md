@@ -9,6 +9,10 @@ devices (9p, console, net) into Bochs. Bochs is LGPL-2.1.
 
     docker build -f tinydock/Dockerfile -o tinydock/out .
 
+Release archive (what tinydock downloads): `tinydock/release.sh VERSION`
+builds from a clean checkout and writes `tinydock-bochs-VERSION.tar.zst`
+with its sha256, plus the LGPL text and a source notice.
+
 ## Measurements (2026-12-19, 1 vCPU, wall clock)
 
 Probe: Linux 6.1, postgres:14-alpine, 4,000 rows in 200-row INSERTs
