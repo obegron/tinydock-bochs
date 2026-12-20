@@ -26,6 +26,11 @@ RUN CFLAGS="$OPT -DEMSCRIPTEN -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sTOT
     --disable-large-ramfile --disable-show-ips --disable-stats --disable-logging \
     --enable-repeat-speedups --enable-fast-function-calls --enable-trace-linking="$TRACE_LINKING" --enable-handlers-chaining --enable-avx > /configure.log 2>&1 \
  || { tail -30 /configure.log; exit 1; }
+# Use the SDK's regular allocator with its free-region visitor enabled.
+RUN emcc $OPT -DNDEBUG -DMALLOC_INSPECT_ALL=1 -c /emsdk/upstream/emscripten/system/lib/dlmalloc.c -o /tmp/alloc.o && \
+    emcc $OPT -DNDEBUG -c /emsdk/upstream/emscripten/system/lib/libc/sbrk.c -o /tmp/sbrk.o && \
+    emcc $OPT -c ../tinydock/snapshot.c -o /tmp/snapshot.o && \
+    echo 'LDFLAGS += -sMALLOC=none /tmp/alloc.o /tmp/sbrk.o /tmp/snapshot.o' >> Makefile
 RUN emmake make -j$(nproc) bochs > /make.log 2>&1 \
  || { grep -m5 -A5 " error" /make.log; exit 1; }
 RUN mkdir /out && cp bochs /out/bochs.js && cp bochs.wasm /out/ && cp bios/BIOS-bochs-latest bios/VGABIOS-lgpl-latest /out/

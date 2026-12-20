@@ -28,6 +28,23 @@ docker build --no-cache -f tinydock/Dockerfile -o "$work/second" .
 diff -qr "$work/first" "$work/second"
 ```
 
+## Preparing a snapshot
+
+After stopping the CPU between slices, the launcher can call
+`Module._td_clear_free()` once before encoding memory. The function
+returns the number of bytes visited, including bytes already zero.
+The build enables the free-region visitor in the pinned Emscripten
+SDK's dlmalloc. The visitor skips allocator metadata and live allocations,
+including the entire guest physical RAM vector. It never interprets
+guest memory or allocates from inside the callback.
+
+Clearing stale data lets existing zero-frame handling skip more writes
+on restore. The snapshot still contains all live guest data and may
+contain secrets. The hook is optional and requires no format change.
+
+Run the allocator test on an unpacked build with
+`node tinydock/test-snapshot.cjs tinydock/out`.
+
 ## Measurements (2026-12-19, 1 vCPU, wall clock)
 
 Probe: Linux 6.1, postgres:14-alpine, 4,000 rows in 200-row INSERTs
