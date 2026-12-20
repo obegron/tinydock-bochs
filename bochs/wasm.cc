@@ -95,6 +95,10 @@ FSDevice *fs_disk_init(const char *root_path);
 // Otherwise map the host directory mounted at /rootfs on tag "wasi0".
 extern "C" FSDevice *fs_net_init(const char *url, void (*start_cb)(void *opaque),
                                  void *start_opaque);
+extern "C" void (*fs_cmd_done_hook)(FSFile *f);
+extern "C" int fs_net_cmd_pending(FSFile *f);
+static void td_fscmd_done(FSFile *f);
+static bool td_fs_net;
 extern "C" char *td_rootfs_url(void);   // tinydock/td_lib.js
 extern "C" void td_rootfs_ready(void);
 static void td_rootfs_start(void *opaque) { td_rootfs_ready(); }
@@ -110,6 +114,8 @@ PLUGIN_ENTRY_FOR_MODULE(mapdirVirtio9p)
     if (url) {
       wasi0fs = fs_net_init(url, td_rootfs_start, NULL);
       tag = "root";
+      td_fs_net = true;
+      fs_cmd_done_hook = td_fscmd_done;
       free(url);
     } else {
       wasi0fs = fs_disk_init("/rootfs");
@@ -2339,6 +2345,50 @@ void bx_virtio_9p_ctrl_c::virtio_9p_open_done(FSDevice *fs, FSQID *qid, int err,
     queue_notify(queue_idx);
 }
 
+#if defined(EMSCRIPTEN)
+// tinydock: a read of /.fscmd while its request is in flight waits here
+// for the reply instead of returning nothing, so tdio sleeps in the kernel
+// rather than polling. Other 9p requests keep flowing; virtio and the Linux
+// 9p client allow replies out of order. The table lives in WASM memory and
+// survives snapshots with the pending request.
+#define TD_HELD_READS 16
+static struct {
+  bool used;
+  int queue_idx, desc_idx;
+  Bit16u tag;
+  Bit32u fid, count;
+  FSFile *f;
+} td_held[TD_HELD_READS];
+
+// Answer held read i with the request's reply (or nothing, as before, when
+// the guest gives up on it) and release the slot.
+static void td_held_reply(int i, bool with_data)
+{
+  bx_virtio_9p_ctrl_c *dev = wasi0;
+  int count = td_held[i].count;
+  Bit8u *buf = (Bit8u *)malloc(count + 4);
+  int n = 0;
+  td_held[i].used = false;
+  if (with_data) {
+    n = dev->get_fs()->fs_read(dev->get_fs(), td_held[i].f, 0, buf + 4, count);
+    if (n < 0) {
+      free(buf);
+      dev->virtio_9p_send_error(td_held[i].queue_idx, td_held[i].desc_idx, td_held[i].tag, n);
+      return;
+    }
+  }
+  put_le32(buf, n);
+  dev->virtio_9p_send_reply(td_held[i].queue_idx, td_held[i].desc_idx, 116, td_held[i].tag, buf, n + 4);
+  free(buf);
+}
+
+static void td_fscmd_done(FSFile *f)
+{
+  for (int i = 0; i < TD_HELD_READS; i++)
+    if (td_held[i].used && td_held[i].f == f) td_held_reply(i, true);
+}
+#endif
+
 int bx_virtio_9p_ctrl_c::device_recv(int queue_idx, int desc_idx, int read_size, int write_size)
 {
     VIRTIO9PDevice *s = &BX_VIRTIO_9P_THIS p9fs;
@@ -2793,7 +2843,12 @@ int bx_virtio_9p_ctrl_c::device_recv(int queue_idx, int desc_idx, int read_size,
             if (unmarshall(queue_idx, desc_idx, &offset, 
                            "h", &oldtag))
                 goto protocol_error;
-            /* ignored */
+#if defined(EMSCRIPTEN)
+            /* The flushed request must be answered before Rflush. */
+            for (int i = 0; i < TD_HELD_READS; i++)
+                if (td_held[i].used && td_held[i].tag == oldtag && this == wasi0)
+                    td_held_reply(i, false);
+#endif
             virtio_9p_send_reply(queue_idx, desc_idx, id, tag, NULL, 0);
         }
         break;
@@ -2855,6 +2910,22 @@ int bx_virtio_9p_ctrl_c::device_recv(int queue_idx, int desc_idx, int read_size,
             f = fid_find(fid);
             if (!f)
                 goto fid_not_found;
+#if defined(EMSCRIPTEN)
+            if (td_fs_net && this == wasi0 && fs_net_cmd_pending(f)) {
+                int i;
+                for (i = 0; i < TD_HELD_READS && td_held[i].used; i++);
+                if (i < TD_HELD_READS) { /* else answer now, as before */
+                    td_held[i].used = true;
+                    td_held[i].queue_idx = queue_idx;
+                    td_held[i].desc_idx = desc_idx;
+                    td_held[i].tag = tag;
+                    td_held[i].fid = fid;
+                    td_held[i].count = count;
+                    td_held[i].f = f;
+                    break;
+                }
+            }
+#endif
             buf = (Bit8u *)malloc(count + 4);
             n = fs->fs_read(fs, f, offs, buf + 4, count);
             if (n < 0) {
@@ -2904,6 +2975,11 @@ int bx_virtio_9p_ctrl_c::device_recv(int queue_idx, int desc_idx, int read_size,
             if (unmarshall(queue_idx, desc_idx, &offset, 
                            "w", &fid))
                 goto protocol_error;
+#if defined(EMSCRIPTEN)
+            for (int i = 0; i < TD_HELD_READS; i++)
+                if (td_held[i].used && td_held[i].fid == fid && this == wasi0)
+                    td_held_reply(i, false);
+#endif
             fid_delete(fid);
             virtio_9p_send_reply(queue_idx, desc_idx, id, tag, NULL, 0);
         }

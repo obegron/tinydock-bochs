@@ -101,9 +101,12 @@ Measured 2026-12-20 on a restored Alpine guest during a 10-second guest sleep,
 as host CPU for the whole Node process: 36–43% with a 1 ms host poll on
 v0.2.0, 24% with the 1–5 ms host back-off, and 16% with this build. A
 4,000-row PostgreSQL write is unchanged and the first query on a fresh
-connection takes about 85 ms instead of 100 ms. Most of the remaining idle
-work is the guest: the tinydock agent polls `/.fscmd` while its long poll is
-pending.
+connection takes about 85 ms instead of 100 ms.
+
+Since v0.4.0, a read of `/.fscmd` waits while its request is in flight
+(see Root filesystem). The agent no longer polls for its pending long poll,
+and the same idle sleep costs 8.6–8.9% of a core. The rest is mostly the
+guest's 100 Hz jiffies tick.
 
 ## Direct kernel boot
 
@@ -123,6 +126,14 @@ TinyEMU/JSLinux network layout (`head` + `files/`, tinydock's `dist/rootfs`)
 with TinyEMU's MIT `fs_net` (`bochs/tinyemu/`), fetching through
 `XMLHttpRequest` like JSLinux. It keeps ownership and modes, has a writable
 in-memory overlay, and carries the `/.fscmd` channel tinydock's agent uses.
+TinyEMU answers a `/.fscmd` read with nothing until the request completes,
+so the guest polls. Here the 9p server holds such a read and answers it when
+the request completes. Other 9p requests keep flowing, because virtio and the
+Linux 9p client accept replies out of order. A Tflush or clunk of a held read
+answers it empty first, as TinyEMU would have. Held reads live in WASM memory,
+so a snapshot taken during the agent's long poll answers it after restore.
+Pollers written for JSLinux work unchanged: their first read now returns the
+reply.
 File data stays in wasm memory. `Module.tdRootfsReady()` fires once `head`
 and the file list are loaded. Without a URL, the host directory mounted at
 `/rootfs` is served on tag `wasi0` (ktock's backend, host uid/gid).

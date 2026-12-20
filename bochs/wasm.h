@@ -497,6 +497,7 @@ public:
   void virtio_9p_open_reply(FSDevice *fs, FSQID *qid, int err, P9OpenInfo *oi);
   void virtio_9p_open_done(FSDevice *fs, FSQID *qid, int err, P9OpenInfo *oi);
   int unmarshall(int queue_idx, int desc_idx, int *poffset, const char *fmt, ...);
+  FSDevice *get_fs(void) { return p9fs.fs; }
 
 private:
   char *mount_tag;

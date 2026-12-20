@@ -2583,9 +2583,22 @@ static int fs_cmd_xhr(FSDevice *fs, FSFile *f,
     return -P9_EIO;
 }
 
+/* tinydock: the 9p server can hold a .fscmd read while its request is in
+   flight instead of answering with nothing, so the guest sleeps instead of
+   polling. fs_cmd_done_hook(f) runs when the request for f completes. */
+void (*fs_cmd_done_hook)(FSFile *f);
+
+int fs_net_cmd_pending(FSFile *f)
+{
+    FSINode *n = f->inode;
+    return f->is_opened && n && n->type == FT_REG && n->u.reg.is_fscmd &&
+        f->req && f->req->xhr_state && f->req->reply_len == 0;
+}
+
 static void fs_cmd_xhr_on_load(FSDevice *fs, FSFile *f, int64_t size,
                                void *opaque)
 {
+    FSFile *done = NULL;
     CmdXHRState *s = opaque;
     FSCMDRequest *req;
     int ret;
@@ -2608,8 +2621,11 @@ static void fs_cmd_xhr_on_load(FSDevice *fs, FSFile *f, int64_t size,
         put_le32(req->reply_buf, ret);
         req->reply_len = sizeof(ret);
         req->xhr_state = NULL;
+        done = s->req_fd;
     }
     free(s);
+    if (done && fs_cmd_done_hook)
+        fs_cmd_done_hook(done);
 }
 
 static int fs_cmd_set_base_url(FSDevice *fs, const char *p)

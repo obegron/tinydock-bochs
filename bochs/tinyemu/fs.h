@@ -196,6 +196,9 @@ struct FSDevice {
 FSDevice *fs_disk_init(const char *root_path);
 FSDevice *fs_mem_init(void);
 FSDevice *fs_net_init(const char *url, void (*start)(void *opaque), void *opaque);
+/* tinydock: hold .fscmd reads until the request completes (fs_net.c) */
+extern void (*fs_cmd_done_hook)(FSFile *f);
+int fs_net_cmd_pending(FSFile *f);
 void fs_net_set_pwd(FSDevice *fs, const char *pwd);
 #ifdef EMSCRIPTEN
 void fs_import_file(const char *filename, uint8_t *buf, int buf_len);
