@@ -97,6 +97,10 @@ corei7_haswell_4770_t::corei7_haswell_4770_t(BX_CPU_C *cpu): bx_cpuid_t(cpu)
   enable_cpu_extension(BX_ISA_SMEP);
   enable_cpu_extension(BX_ISA_RDRAND);
   enable_cpu_extension(BX_ISA_FCS_FDS_DEPRECATION);
+  // tinydock: real Haswell has no SHA extensions. Report them anyway:
+  // software then hashes with single emulated SHA instructions instead
+  // of long emulated AVX2 sequences (Docker image imports, pulls).
+  enable_cpu_extension(BX_ISA_SHA);
 }
 
 void corei7_haswell_4770_t::get_cpuid_leaf(Bit32u function, Bit32u subfunction, cpuid_function_t *leaf) const
