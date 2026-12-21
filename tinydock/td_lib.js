@@ -43,7 +43,8 @@ addToLibrary({
     http.onerror = fail;
     if (_request == 'POST') {
       http.setRequestHeader('Content-type', 'application/octet-stream');
-      http.send(HEAPU8.slice(post_data, post_data + post_data_len));
+      // Pointers above 2 GiB arrive as negative numbers: convert them.
+      http.send(HEAPU8.slice(post_data >>> 0, (post_data >>> 0) + post_data_len));
     } else {
       http.send(null);
     }
