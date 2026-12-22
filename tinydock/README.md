@@ -106,9 +106,13 @@ The Docker build uses 262,144 direct-mapped entries for decoded traces.
 The old 65,536-entry index used only the low 16 bits of the physical
 address before applying the fetch mode mask. Code at addresses 64 KiB
 apart could evict the same slot. The larger index uses the low 18 bits.
-It adds 4.5 MiB per WASM CPU and leaves the decoded instruction pool,
-invalidation rules, chain depth limit and timer checks unchanged.
-Native builds retain the original size.
+It adds 4.5 MiB per WASM CPU. Invalidation rules, chain depth limit and
+timer checks are unchanged.
+
+The pool behind the index holds 2,359,296 decoded instructions of 32 bytes.
+All traces are dropped when it is full. With the original 589,824 it held
+about 53,000 traces, and filled up 78 times in eight container starts.
+Native builds retain both original sizes.
 
 To compare the smaller cache or collect counters, build separate images.
 
@@ -117,14 +121,17 @@ docker build --build-arg ICACHE_ENTRIES=65536 -f tinydock/Dockerfile -o tinydock
 docker build --build-arg TRACE_STATS=1 -f tinydock/Dockerfile -o tinydock/work/stats .
 ```
 
-`ICACHE_ENTRIES` must be a power of two, at least 4096. Use separate
+`ICACHE_ENTRIES` must be a power of two, at least 4096. `ICACHE_POOL` sets
+the number of decoded instructions. Use separate
 snapshots for each build. Leave counters off when timing workloads.
 
 With `TRACE_STATS=1`, call `Module._td_trace_stats()` between slices to
 get the byte offset of ten cumulative unsigned 64-bit counters in WASM
 memory. The order is CPU-loop dispatches, CPU-loop instruction cache
 misses, link attempts, direct hits, relinks, link misses, asynchronous
-event exits, depth exits, timer exits and link prefetches. Read a fresh
+event exits, depth exits, timer exits and link prefetches.
+`Module._td_pool_flush_count()` gives the offset of one more counter, the
+times the pool was full. Read a fresh
 view after memory growth. Subtract the starting values on restore because
 the snapshot includes the counters. Tinydock's `tools/bochs-traces.cjs`
 preload samples these values during restored guest workloads.
