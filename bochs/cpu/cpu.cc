@@ -75,6 +75,10 @@ extern "C" EMSCRIPTEN_KEEPALIVE Bit64u *td_trace_stats() { return counters; }
 #define TD_COUNT(id) ((void)0)
 #endif
 
+#if BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS
+extern void genDummyICacheEntry(bxInstruction_c *i);
+#endif
+
 int BX_CPU_C::cpu_loop(void)
 {
   // jmp_buf_env.state = 0;
@@ -141,6 +145,14 @@ int BX_CPU_C::cpu_loop(void)
       TD_COUNT(Dispatch);
       // want to allow changing of the instruction inside instrumentation callback
       BX_INSTR_BEFORE_EXECUTION(BX_CPU_ID, i);
+      if (BX_CPU_THIS_PTR async_event) {
+        // Single step, an interrupt shadow or a breakpoint in this page: run
+        // one instruction, although it might not check for events itself.
+        static bxInstruction_c single[2];
+        single[0] = *i;
+        genDummyICacheEntry(&single[1]);
+        i = single;
+      }
       RIP += i->ilen();
       // when handlers chaining is enabled this single call will execute entire trace
       BX_CPU_CALL_METHOD(i->execute1, (i)); // might iterate repeat instruction
@@ -326,6 +338,8 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::linkTrace(bxInstruction_c *i)
   if (eipBiased >= BX_CPU_THIS_PTR eipPageWindowSize) {
     TD_COUNT(LinkPrefetch);
     prefetch();
+    // a code breakpoint in the new page
+    if (BX_CPU_THIS_PTR async_event) return;
     eipBiased = RIP + BX_CPU_THIS_PTR eipPageBias;
   }
 

@@ -2529,6 +2529,26 @@ int assignHandler(bxInstruction_c *i, Bit32u fetchModeMask)
       if (i->seg() == BX_SEG_REG_SS)
         i->execute1 = &BX_CPU_C::MOV32S_EdGdM;
     }
+
+#if BX_SUPPORT_X86_64
+    if (i->as64L() && i->seg() < BX_SEG_REG_FS) {
+      static const struct { BxExecutePtr_tR usual, base, indexed; } fast[] = {
+        { &BX_CPU_C::MOV_GqEqM, &BX_CPU_C::MOV_GqEq_FAST_B, &BX_CPU_C::MOV_GqEq_FAST_BI },
+        { &BX_CPU_C::MOV_EqGqM, &BX_CPU_C::MOV_EqGq_FAST_B, &BX_CPU_C::MOV_EqGq_FAST_BI },
+        { &BX_CPU_C::MOV64_GdEdM, &BX_CPU_C::MOV_GdEd_FAST_B, &BX_CPU_C::MOV_GdEd_FAST_BI },
+        { &BX_CPU_C::MOV64_EdGdM, &BX_CPU_C::MOV_EdGd_FAST_B, &BX_CPU_C::MOV_EdGd_FAST_BI },
+        { &BX_CPU_C::MOVZX_GdEbM, &BX_CPU_C::MOVZX_GdEb_FAST_B, &BX_CPU_C::MOVZX_GdEb_FAST_BI },
+        { &BX_CPU_C::CMP_GqEqM, &BX_CPU_C::CMP_GqEq_FAST_B, &BX_CPU_C::CMP_GqEq_FAST_BI },
+        { &BX_CPU_C::LEA_GqM, &BX_CPU_C::LEA_Gq_FAST_B, &BX_CPU_C::LEA_Gq_FAST_BI },
+      };
+      for (unsigned n = 0; n < sizeof(fast) / sizeof(fast[0]); n++) {
+        if (i->execute1 == fast[n].usual) {
+          i->execute1 = i->sibIndex() == 4 ? fast[n].base : fast[n].indexed;
+          break;
+        }
+      }
+    }
+#endif
   }
   else {
     i->execute1 = BxOpcodesTable[ia_opcode].execute2;
