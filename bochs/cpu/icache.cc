@@ -126,13 +126,15 @@ bxICacheEntry_c* BX_CPU_C::serveICacheMiss(Bit32u eipBiased, bx_phy_address pAdd
          break;
       }
       // First instruction is boundary fetch, leave the trace cache entry
-      // invalid for now because boundaryFetch() can fault
-      entry->pAddr = ~entry->pAddr;
+      // invalid for now because boundaryFetch() can fault. The next trace then
+      // takes the same place in the pool, so this entry must never match
+      // anything, not even in flushSMC().
+      entry->pAddr = BX_ICACHE_INVALID_PHY_ADDRESS;
       entry->tlen = 1;
       boundaryFetch(fetchPtr, remainingInPage, i);
 
       // Add the instruction to trace cache
-      entry->pAddr = ~entry->pAddr;
+      entry->pAddr = pAddr;
       entry->traceMask = 0x80000000; /* last line in page */
       pageWriteStampTable.markICacheMask(entry->pAddr, entry->traceMask);
       pageWriteStampTable.markICacheMask(BX_CPU_THIS_PTR pAddrFetchPage, 0x1);
