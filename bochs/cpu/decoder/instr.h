@@ -96,6 +96,11 @@ public:
   // using 5-bit field for registers (16 regs in 64-bit, RIP, NIL)
   Bit8u metaData[8];
 
+  // For an instruction that shares the update of RIP and icount with others
+  // (see fast64.cc): how many of the group come before it, and its own length.
+  // ilen then reaches to the end of the group. The length is 0 outside groups.
+  Bit8u groupIndex, groupOwnLen;
+
   union {
     // Form (longest case): [opcode+modrm+sib/displacement32/immediate32]
     struct {

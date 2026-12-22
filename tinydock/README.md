@@ -125,6 +125,13 @@ docker build --build-arg TRACE_STATS=1 -f tinydock/Dockerfile -o tinydock/work/s
 the number of decoded instructions. Use separate
 snapshots for each build. Leave counters off when timing workloads.
 
+Common 64-bit instructions that follow each other in a trace share one update
+of RIP and the instruction count (`cpu/fast64.cc`). Updating them after every
+instruction cost more than most of the instructions did. On paired runs of a
+Docker guest, gzip took 8% less time, starting `mysqld --help` 5% less and
+starting containers 2% less. Anything that can fault or raise an event leaves
+the short path first, so the guest sees the same state as before.
+
 With `TRACE_STATS=1`, call `Module._td_trace_stats()` between slices to
 get the byte offset of ten cumulative unsigned 64-bit counters in WASM
 memory. The order is CPU-loop dispatches, CPU-loop instruction cache

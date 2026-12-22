@@ -77,6 +77,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE Bit64u *td_trace_stats() { return counters; }
 
 #if BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS
 extern void genDummyICacheEntry(bxInstruction_c *i);
+extern void ungroupInstruction(bxInstruction_c *i);
 #endif
 
 int BX_CPU_C::cpu_loop(void)
@@ -147,9 +148,10 @@ int BX_CPU_C::cpu_loop(void)
       BX_INSTR_BEFORE_EXECUTION(BX_CPU_ID, i);
       if (BX_CPU_THIS_PTR async_event) {
         // Single step, an interrupt shadow or a breakpoint in this page: run
-        // one instruction, although it might not check for events itself.
+        // one instruction, outside of its group.
         static bxInstruction_c single[2];
         single[0] = *i;
+        ungroupInstruction(&single[0]);
         genDummyICacheEntry(&single[1]);
         i = single;
       }

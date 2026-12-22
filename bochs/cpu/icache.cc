@@ -76,6 +76,8 @@ void genDummyICacheEntry(bxInstruction_c *i)
 
 #endif
 
+extern void groupInstructions(bxInstruction_c *i, unsigned count);
+
 bxICacheEntry_c* BX_CPU_C::serveICacheMiss(Bit32u eipBiased, bx_phy_address pAddr)
 {
   bxICacheEntry_c *entry = BX_CPU_THIS_PTR iCache.get_entry(pAddr, BX_CPU_THIS_PTR fetchModeMask);
@@ -108,6 +110,8 @@ bxICacheEntry_c* BX_CPU_C::serveICacheMiss(Bit32u eipBiased, bx_phy_address pAdd
 #endif
     BX_MAX_TRACE_LENGTH;
 
+  bxInstruction_c *first = i;
+
   for (unsigned n=0;n < quantum;n++)
   {
 #if BX_SUPPORT_X86_64
@@ -138,6 +142,11 @@ bxICacheEntry_c* BX_CPU_C::serveICacheMiss(Bit32u eipBiased, bx_phy_address pAdd
       entry->traceMask = 0x80000000; /* last line in page */
       pageWriteStampTable.markICacheMask(entry->pAddr, entry->traceMask);
       pageWriteStampTable.markICacheMask(BX_CPU_THIS_PTR pAddrFetchPage, 0x1);
+#if BX_SUPPORT_SMP == 0
+      // the second page has code from now on, which a push needs to know
+      if (BX_CPU_THIS_PTR pAddrFetchPage == BX_CPU_THIS_PTR pAddrStackPage)
+        invalidate_stack_cache();
+#endif
 
 #if BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS
       entry->tlen++; /* Add the inserted end of trace opcode */
@@ -175,15 +184,22 @@ bxICacheEntry_c* BX_CPU_C::serveICacheMiss(Bit32u eipBiased, bx_phy_address pAdd
     // try to find a trace starting from current pAddr and merge
     if (remainingInPage >= 15) { // avoid merging with page split trace
       if (mergeTraces(entry, i, pAddr)) {
-          entry->traceMask |= traceMask;
-          pageWriteStampTable.markICacheMask(pAddr, entry->traceMask);
-          BX_CPU_THIS_PTR iCache.commit_trace(entry->tlen);
-          return entry;
+#if BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS && BX_SUPPORT_X86_64
+        if (long64_mode()) groupInstructions(first, i - first);
+#endif
+        entry->traceMask |= traceMask;
+        pageWriteStampTable.markICacheMask(pAddr, entry->traceMask);
+        BX_CPU_THIS_PTR iCache.commit_trace(entry->tlen);
+        return entry;
       }
     }
   }
 
 //BX_INFO(("commit trace %08x len=%d mask %08x", (Bit32u) entry->pAddr, entry->tlen, pageWriteStampTable.getFineGranularityMapping(entry->pAddr)));
+
+#if BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS && BX_SUPPORT_X86_64
+  if (long64_mode()) groupInstructions(first, i - first);
+#endif
 
   entry->traceMask |= traceMask;
 

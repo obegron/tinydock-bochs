@@ -4207,23 +4207,6 @@ public: // for now...
   BX_SMF void JMP_EqR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void JMP_EqM(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
 
-  // For 64-bit addresses without a segment base: B is base + displacement,
-  // BI adds the scaled index.
-  BX_SMF void MOV_GqEq_FAST_B(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void MOV_GqEq_FAST_BI(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void MOV_GdEd_FAST_B(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void MOV_GdEd_FAST_BI(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void MOVZX_GdEb_FAST_B(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void MOVZX_GdEb_FAST_BI(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void CMP_GqEq_FAST_B(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void CMP_GqEq_FAST_BI(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void MOV_EqGq_FAST_B(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void MOV_EqGq_FAST_BI(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void MOV_EdGd_FAST_B(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void MOV_EdGd_FAST_BI(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void LEA_Gq_FAST_B(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void LEA_Gq_FAST_BI(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-
   BX_SMF void JMP64_Ep(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void PUSHF_Fq(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void POPF_Fq(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
@@ -5760,19 +5743,10 @@ class bxInstruction_c;
   BX_EXECUTE_INSTRUCTION(i);                           \
 }
 
-// For instructions that cannot raise an event. cpu_loop runs a single
-// instruction at a time while an event is pending.
-#define BX_NEXT_INSTR_QUIET(i) {                       \
-  BX_COMMIT_INSTRUCTION(i);                            \
-  ++i;                                                 \
-  BX_EXECUTE_INSTRUCTION(i);                           \
-}
-
 #else // BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS
 
 #define BX_NEXT_TRACE(i) { return; }
 #define BX_NEXT_INSTR(i) { return; }
-#define BX_NEXT_INSTR_QUIET(i) { return; }
 #define BX_LINK_TRACE(i) { return; }
 
 #endif
