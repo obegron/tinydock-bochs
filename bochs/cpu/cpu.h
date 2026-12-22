@@ -1681,9 +1681,6 @@ public: // for now...
   BX_SMF void BSWAP_RX(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void BSWAP_ERX(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
 
-  BX_SMF void ZERO_IDIOM_GwR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-  BX_SMF void ZERO_IDIOM_GdR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
-
   BX_SMF void ADD_GbEbR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void OR_GbEbR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void ADC_GbEbR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
@@ -1927,7 +1924,9 @@ public: // for now...
   BX_SMF void JMP16_Ep(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
 
   BX_SMF void JMP_EdR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
+  BX_SMF void JMP_EdM(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void JMP_EwR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
+  BX_SMF void JMP_EwM(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
 
   BX_SMF void SLDT_Ew(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void STR_Ew(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
@@ -1943,6 +1942,16 @@ public: // for now...
   BX_SMF void SMSW_EwR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void SMSW_EwM(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void LMSW_Ew(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
+
+  BX_SMF void ZERO_IDIOM_GwR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
+  BX_SMF void ZERO_IDIOM_GdR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
+  BX_SMF void ZERO_IDIOM_SSE_VdqR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
+
+  BX_SMF void TEST_GwR_ZERO_IDIOM(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
+  BX_SMF void TEST_GdR_ZERO_IDIOM(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
+#if BX_SUPPORT_X86_64
+  BX_SMF void TEST_GqR_ZERO_IDIOM(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
+#endif
 
   // LOAD methods
   BX_SMF void LOAD_Eb(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
@@ -4196,6 +4205,7 @@ public: // for now...
   BX_SMF void CALL_EqR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void CALL64_Ep(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void JMP_EqR(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
+  BX_SMF void JMP_EqM(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void JMP64_Ep(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void PUSHF_Fq(bxInstruction_c *) BX_CPP_AttrRegparmN(1);
   BX_SMF void POPF_Fq(bxInstruction_c *) BX_CPP_AttrRegparmN(1);

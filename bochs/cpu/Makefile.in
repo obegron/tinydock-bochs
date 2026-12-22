@@ -123,6 +123,7 @@ OBJS = \
 	paging.o \
 	rdrand.o \
 	wide_int.o \
+	idiom.o \
 	decoder/disasm.o
 	
 # Objects which are only used for x86-64 code
@@ -797,6 +798,7 @@ vmx.o: vmx.@CPP_SUFFIX@ ../bochs.h ../config.h ../osdep.h ../bx_debug/debug.h \
  ../gui/paramtree.h ../gui/gui.h decoder/ia_opcodes.h \
  decoder/ia_opcodes.def
 wide_int.o: wide_int.@CPP_SUFFIX@ wide_int.h ../config.h
+idiom.o: idiom.@CPP_SUFFIX@ ../bochs.h ../config.h cpu.h lazy_flags.h xmm.h stack.h access.h
 xsave.o: xsave.@CPP_SUFFIX@ ../bochs.h ../config.h ../osdep.h ../bx_debug/debug.h \
  ../config.h ../osdep.h ../cpu/decoder/decoder.h ../gui/paramtree.h \
  ../logio.h ../instrument/stubs/instrument.h cpu.h \

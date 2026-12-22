@@ -128,6 +128,8 @@ void BX_MEM_C::init_memory(Bit64u guest, Bit64u host, Bit32u block_size)
   memset(BX_MEM_THIS rom, 0xff, BIOSROMSZ + EXROMSIZE + 4096);
 
   BX_MEM_THIS block_size = block_size;
+  BX_MEM_THIS block_shift = 0;
+  while ((1u << BX_MEM_THIS block_shift) < block_size) BX_MEM_THIS block_shift++;
   // block must be large enough to fit num_blocks in 32-bit
   BX_ASSERT((BX_MEM_THIS len / BX_MEM_THIS block_size) <= 0xffffffff);
 
@@ -154,8 +156,6 @@ void BX_MEM_C::init_memory(Bit64u guest, Bit64u host, Bit32u block_size)
   BX_MEM_THIS overflow = guest > host;
   if (BX_MEM_THIS overflow) {
     Bit32u slots = (Bit32u)(host / block_size);
-    BX_MEM_THIS block_shift = 0;
-    while ((1u << BX_MEM_THIS block_shift) < block_size) BX_MEM_THIS block_shift++;
     BX_MEM_THIS hand = BX_MEM_THIS touch = 0;
     BX_MEM_THIS slot_block = new Bit32u[slots]();
     BX_MEM_THIS slot_touch = new Bit32u[slots]();
@@ -196,7 +196,7 @@ void BX_MEM_C::init_memory(Bit64u guest, Bit64u host, Bit32u block_size)
 Bit8u* BX_MEM_C::get_vector(bx_phy_address addr)
 {
   if (addr >= BX_PCI_HOLE_START) addr -= BX_PCI_HOLE_SIZE;
-  Bit32u block = (Bit32u)(addr / BX_MEM_THIS block_size);
+  Bit32u block = (Bit32u)(addr >> BX_MEM_THIS block_shift);
 #if (BX_LARGE_RAMFILE)
   if (!BX_MEM_THIS blocks[block] || (BX_MEM_THIS blocks[block] == BX_MEM_THIS swapped_out))
 #else

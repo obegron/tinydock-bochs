@@ -35,6 +35,11 @@ BX_CPP_INLINE unsigned parity_byte(Bit8u val_8)
 
 BX_CPP_INLINE unsigned tzcntw(Bit16u val_16)
 {
+  if (val_16 == 0) return 16;
+
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_ctz(val_16);
+#else
   Bit16u mask = 0x1;
   unsigned count = 0;
 
@@ -44,10 +49,16 @@ BX_CPP_INLINE unsigned tzcntw(Bit16u val_16)
   }
 
   return count;
+#endif
 }
 
 BX_CPP_INLINE unsigned tzcntd(Bit32u val_32)
 {
+  if (val_32 == 0) return 32;
+
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_ctz(val_32);
+#else
   Bit32u mask = 0x1;
   unsigned count = 0;
 
@@ -57,10 +68,16 @@ BX_CPP_INLINE unsigned tzcntd(Bit32u val_32)
   }
 
   return count;
+#endif
 }
 
 BX_CPP_INLINE unsigned tzcntq(Bit64u val_64)
 {
+  if (val_64 == 0) return 64;
+
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_ctzll(val_64);
+#else
   Bit64u mask = 0x1;
   unsigned count = 0;
 
@@ -70,12 +87,18 @@ BX_CPP_INLINE unsigned tzcntq(Bit64u val_64)
   }
 
   return count;
+#endif
 }
 
 // lzcnt
 
 BX_CPP_INLINE unsigned lzcntw(Bit16u val_16)
 {
+  if (val_16 == 0) return 16;
+
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_clz(val_16) - 16;
+#else
   Bit16u mask = 0x8000;
   unsigned count = 0;
 
@@ -85,10 +108,16 @@ BX_CPP_INLINE unsigned lzcntw(Bit16u val_16)
   }
 
   return count;
+#endif
 }
 
 BX_CPP_INLINE unsigned lzcntd(Bit32u val_32)
 {
+  if (val_32 == 0) return 32;
+
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_clz(val_32);
+#else
   Bit32u mask = 0x80000000;
   unsigned count = 0;
 
@@ -98,10 +127,16 @@ BX_CPP_INLINE unsigned lzcntd(Bit32u val_32)
   }
 
   return count;
+#endif
 }
 
 BX_CPP_INLINE unsigned lzcntq(Bit64u val_64)
 {
+  if (val_64 == 0) return 64;
+
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_clzll(val_64);
+#else
   Bit64u mask = BX_CONST64(0x8000000000000000);
   unsigned count = 0;
 
@@ -111,31 +146,43 @@ BX_CPP_INLINE unsigned lzcntq(Bit64u val_64)
   }
 
   return count;
+#endif
 }
 
 // popcnt
 
 BX_CPP_INLINE unsigned popcntb(Bit8u val_8)
 {
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_popcount(val_8);
+#else
   val_8 = ((val_8>>1) & 0x55) + (val_8 & 0x55);
   val_8 = ((val_8>>2) & 0x33) + (val_8 & 0x33);
   val_8 = ((val_8>>4) & 0x0F) + (val_8 & 0x0F);
 
   return (unsigned) val_8;
+#endif
 }
 
 BX_CPP_INLINE unsigned popcntw(Bit16u val_16)
 {
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_popcount(val_16);
+#else
   val_16 = ((val_16>>1) & 0x5555) + (val_16 & 0x5555);
   val_16 = ((val_16>>2) & 0x3333) + (val_16 & 0x3333);
   val_16 = ((val_16>>4) & 0x0F0F) + (val_16 & 0x0F0F);
   val_16 = ((val_16>>8) & 0x00FF) + (val_16 & 0x00FF);
 
   return (unsigned) val_16;
+#endif
 }
 
 BX_CPP_INLINE unsigned popcntd(Bit32u val_32)
 {
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_popcount(val_32);
+#else
   val_32 = ((val_32 >>  1) & 0x55555555) + (val_32 & 0x55555555);
   val_32 = ((val_32 >>  2) & 0x33333333) + (val_32 & 0x33333333);
   val_32 = ((val_32 >>  4) & 0x0F0F0F0F) + (val_32 & 0x0F0F0F0F);
@@ -143,10 +190,14 @@ BX_CPP_INLINE unsigned popcntd(Bit32u val_32)
   val_32 = ((val_32 >> 16) & 0x0000FFFF) + (val_32 & 0x0000FFFF);
 
   return (unsigned) val_32;
+#endif
 }
 
 BX_CPP_INLINE unsigned popcntq(Bit64u val_64)
 {
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_popcountll(val_64);
+#else
   val_64 = ((val_64 >>  1) & BX_CONST64(0x5555555555555555)) + (val_64 & BX_CONST64(0x5555555555555555));
   val_64 = ((val_64 >>  2) & BX_CONST64(0x3333333333333333)) + (val_64 & BX_CONST64(0x3333333333333333));
   val_64 = ((val_64 >>  4) & BX_CONST64(0x0F0F0F0F0F0F0F0F)) + (val_64 & BX_CONST64(0x0F0F0F0F0F0F0F0F));
@@ -155,7 +206,14 @@ BX_CPP_INLINE unsigned popcntq(Bit64u val_64)
   val_64 = ((val_64 >> 32) & BX_CONST64(0x00000000FFFFFFFF)) + (val_64 & BX_CONST64(0x00000000FFFFFFFF));
 
   return (unsigned) val_64;
+#endif
 }
+
+// index of the highest bit set, for a value that is not 0
+
+BX_CPP_INLINE unsigned most_significant_bitw(Bit16u val_16) { return 15 - lzcntw(val_16); }
+BX_CPP_INLINE unsigned most_significant_bitd(Bit32u val_32) { return 31 - lzcntd(val_32); }
+BX_CPP_INLINE unsigned most_significant_bitq(Bit64u val_64) { return 63 - lzcntq(val_64); }
 
 // bit extract
 

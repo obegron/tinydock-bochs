@@ -100,6 +100,7 @@ private:
 
   Bit64u  len, allocated;  // could be > 4G
   Bit32u  block_size;      // individual block size, must be power of 2
+  Bit32u  block_shift;     // log2 of block_size
   Bit8u   *actual_vector;
   Bit8u   *vector;   // aligned correctly
   Bit8u  **blocks;
@@ -119,7 +120,6 @@ private:
   // Guest RAM larger than the host allocation: blocks not in use move to
   // memory outside the WASM heap (Module.tdOverflow in misc_mem.cc).
   bool    overflow;
-  Bit32u  block_shift;
   Bit32u  hand;            // next allocated slot to consider for eviction
   Bit32u  touch;           // counts get_vector() calls
   Bit32u  *slot_block;     // block held by each allocated slot

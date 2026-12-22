@@ -413,21 +413,29 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::AESKEYGENASSIST_VdqWdqIbR(bxInstruction_c 
 
 BX_CPP_INLINE void xmm_pclmulqdq(BxPackedXmmRegister *r, Bit64u a, Bit64u b)
 {
-  BxPackedXmmRegister tmp;
+  // the products are up to 67 bits wide, keep them as low qword and high (3 bits) part
+  Bit64u table_lo[16], table_hi[16];
 
-  tmp.xmm64u(0) = a;
-  tmp.xmm64u(1) = 0;
-
-  r->clear();
-
-  for (unsigned n = 0; b && n < 64; n++) {
-      if (b & 1) {
-          xmm_xorps(r, &tmp);
-      }
-      tmp.xmm64u(1) = (tmp.xmm64u(1) << 1) | (tmp.xmm64u(0) >> 63);
-      tmp.xmm64u(0) <<= 1;
-      b >>= 1;
+  table_lo[0] = table_hi[0] = 0;
+  for (unsigned bit=0; bit < 4; bit++) {
+    Bit64u a_shifted_lo = a << bit;
+    Bit64u a_shifted_hi = bit ? (a >> (64 - bit)) : 0;
+    unsigned step = 1 << bit;
+    for (unsigned v=0; v < step; v++) {
+      table_lo[step + v] = table_lo[v] ^ a_shifted_lo;
+      table_hi[step + v] = table_hi[v] ^ a_shifted_hi;
+    }
   }
+
+  Bit64u result_lo = 0, result_hi = 0;
+  for (int n=60; n >= 0; n-=4) {
+    unsigned nibble = (unsigned)(b >> n) & 0xf;
+    result_hi = ((result_hi << 4) | (result_lo >> 60)) ^ table_hi[nibble];
+    result_lo = (result_lo << 4) ^ table_lo[nibble];
+  }
+
+  r->xmm64u(0) = result_lo;
+  r->xmm64u(1) = result_hi;
 }
 
 /* 66 0F 3A 44 */
