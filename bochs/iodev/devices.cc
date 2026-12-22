@@ -334,12 +334,13 @@ void bx_devices_c::init(BX_MEM_C *newmem)
   DEV_cmos_set_reg(0x34, (Bit8u) (extended_memory_in_64k & 0xff));
   DEV_cmos_set_reg(0x35, (Bit8u) ((extended_memory_in_64k >> 8) & 0xff));
 
-  Bit64u memory_above_4gb = (mem->get_memory_len() > BX_CONST64(0x100000000)) ?
-                            (mem->get_memory_len() - BX_CONST64(0x100000000)) : 0;
+  // The rest is mapped at 4 GB (memory-bochs.h), reported in units of 64 KB.
+  Bit64u memory_above_4gb = (mem->get_memory_len() > BX_PCI_HOLE_START) ?
+                            (mem->get_memory_len() - BX_PCI_HOLE_START) : 0;
   if (memory_above_4gb) {
     DEV_cmos_set_reg(0x5b, (Bit8u)(memory_above_4gb >> 16));
     DEV_cmos_set_reg(0x5c, (Bit8u)(memory_above_4gb >> 24));
-    DEV_cmos_set_reg(0x5d, memory_above_4gb >> 32);
+    DEV_cmos_set_reg(0x5d, (Bit8u)(memory_above_4gb >> 32));
   }
 
   options = SIM->get_param_string(BXPN_ROM_OPTIONS)->getptr();

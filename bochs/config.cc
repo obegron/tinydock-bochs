@@ -838,9 +838,9 @@ void bx_init_options()
       "Host allocated memory size (megabytes)",
       "Amount of host allocated memory in megabytes",
       // tinydock: wasm32 with -sMAXIMUM_MEMORY=4GB holds one contiguous
-      // allocation above 2 GiB. The i440fx PCI hole starts at 3 GiB and the
-      // BIOS maps no RAM above 4 GiB, so more than 3 GiB would be unusable.
-      1, 3072,
+      // allocation above 2 GiB. Leave 512 MiB of the heap for everything else,
+      // including the files of the root filesystem.
+      1, 3584,
       BX_DEFAULT_MEM_MEGS);
   host_ramsize->set_ask_format("Enter host memory size (MB): [%d] ");
   ram->set_options(ram->SERIES_ASK);

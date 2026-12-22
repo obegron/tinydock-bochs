@@ -80,6 +80,12 @@ struct memory_handler_struct {
   memory_direct_access_handler_t da_handler;
 };
 
+// Guest RAM above 3 GiB. The i440fx PCI hole (device memory, APICs, BIOS ROM)
+// covers 3-4 GiB, so the rest of the RAM appears at 4 GiB and up, like on real
+// chipsets and in upstream Bochs. The RAM itself is stored without the hole.
+const bx_phy_address BX_PCI_HOLE_START = 0xC0000000;
+const Bit64u BX_PCI_HOLE_SIZE = 0x40000000;
+
 #define SMRAM_CODE  1
 #define SMRAM_DATA  2
 
@@ -124,7 +130,9 @@ public:
 
   BX_MEM_SMF void    init_memory(Bit64u guest, Bit64u host, Bit32u block_size);
   BX_MEM_SMF void    cleanup_memory(void);
+  // host address of guest physical address addr, which must be RAM (is_ram)
   BX_MEM_SMF Bit8u*  get_vector(bx_phy_address addr);
+  BX_MEM_SMF bool    is_ram(bx_phy_address addr);
 
   BX_MEM_SMF void    enable_smram(bool enable, bool restricted);
   BX_MEM_SMF void    disable_smram(void);
@@ -189,6 +197,12 @@ BX_CPP_INLINE Bit8u* BX_MEM_C::get_vector(bx_phy_address addr)
   return (BX_MEM_THIS vector + addr);
 }
 */
+
+BX_CPP_INLINE bool BX_MEM_C::is_ram(bx_phy_address addr)
+{
+  if (addr < BX_PCI_HOLE_START) return addr < BX_MEM_THIS len;
+  return addr >= BX_PCI_HOLE_START + BX_PCI_HOLE_SIZE && addr - BX_PCI_HOLE_SIZE < BX_MEM_THIS len;
+}
 
 BX_CPP_INLINE Bit64u BX_MEM_C::get_memory_len(void)
 {

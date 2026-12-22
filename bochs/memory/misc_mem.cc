@@ -177,6 +177,7 @@ void BX_MEM_C::init_memory(Bit64u guest, Bit64u host, Bit32u block_size)
 
 Bit8u* BX_MEM_C::get_vector(bx_phy_address addr)
 {
+  if (addr >= BX_PCI_HOLE_START) addr -= BX_PCI_HOLE_SIZE;
   Bit32u block = (Bit32u)(addr / BX_MEM_THIS block_size);
 #if (BX_LARGE_RAMFILE)
   if (!BX_MEM_THIS blocks[block] || (BX_MEM_THIS blocks[block] == BX_MEM_THIS swapped_out))
@@ -652,7 +653,7 @@ bool BX_MEM_C::dbg_fetch_mem(BX_CPU_C *cpu, bx_phy_address addr, unsigned len, B
       }
     }
 #endif  // #if BX_SUPPORT_PCI
-    else if ((a20addr < BX_MEM_THIS len) && !is_bios)
+    else if (BX_MEM_THIS is_ram(a20addr) && !is_bios)
     {
       if (a20addr < 0x000c0000 || a20addr >= 0x00100000) {
         *buf = *(BX_MEM_THIS get_vector(a20addr));
@@ -697,7 +698,7 @@ bool BX_MEM_C::dbg_set_mem(BX_CPU_C *cpu, bx_phy_address addr, unsigned len, Bit
   struct memory_handler_struct *memory_handler = NULL;
   bool use_memory_handler = false, use_smram = false;
 
-  if ((a20addr + len - 1) > BX_MEM_THIS len) {
+  if (! BX_MEM_THIS is_ram(a20addr) || ! BX_MEM_THIS is_ram(a20addr + len - 1)) {
     return(0); // error, beyond limits of memory
   }
 
@@ -757,7 +758,7 @@ bool BX_MEM_C::dbg_crc32(bx_phy_address addr1, bx_phy_address addr2, Bit32u *crc
   if (addr1 > addr2)
     return(0);
 
-  if (addr2 >= BX_MEM_THIS len)
+  if (! BX_MEM_THIS is_ram(addr1) || ! BX_MEM_THIS is_ram(addr2))
     return(0); // error, specified address past last phy mem addr
 
   unsigned len = 1 + addr2 - addr1;
@@ -858,7 +859,7 @@ Bit8u *BX_MEM_C::getHostMemAddr(BX_CPU_C *cpu, bx_phy_address addr, unsigned rw)
       }
     }
 #endif
-    else if ((a20addr < BX_MEM_THIS len) && !is_bios)
+    else if (BX_MEM_THIS is_ram(a20addr) && !is_bios)
     {
       if (a20addr < 0x000c0000 || a20addr >= 0x00100000) {
         return BX_MEM_THIS get_vector(a20addr);
@@ -890,7 +891,7 @@ Bit8u *BX_MEM_C::getHostMemAddr(BX_CPU_C *cpu, bx_phy_address addr, unsigned rw)
   }
   else
   { // op == {BX_WRITE, BX_RW}
-    if ((a20addr >= BX_MEM_THIS len) || is_bios)
+    if (! BX_MEM_THIS is_ram(a20addr) || is_bios)
       return(NULL); // Error, requested addr is out of bounds.
     else if (a20addr >= 0x000a0000 && a20addr < 0x000c0000)
       return(NULL); // Vetoed!  Mem mapped IO (VGA)

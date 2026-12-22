@@ -14,8 +14,10 @@ class td_block_c : public bx_virtio_ctrl_c {
     Bit64u capacity;
 
     static bool ram(Bit64u addr, Bit32u len) {
-        Bit64u limit = BX_MEM(0)->get_memory_len();
-        if (addr > limit || len > limit - addr) return false;
+        // Guest RAM continues at 4 GiB, past the PCI hole.
+        Bit64u last = addr + (len ? len - 1 : 0);
+        if (last < addr || !BX_MEM(0)->is_ram(addr) || !BX_MEM(0)->is_ram(last)) return false;
+        if (addr < BX_PCI_HOLE_START && last >= BX_PCI_HOLE_START) return false;
         return addr >= 0x100000 || addr + len <= 0xa0000; // exclude VGA and ROM
     }
 

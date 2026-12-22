@@ -692,7 +692,7 @@ void BX_CPU_C::prefetch(void)
     // Sanity checks
     if (! BX_CPU_THIS_PTR eipFetchPtr) {
       bx_phy_address pAddr = BX_CPU_THIS_PTR pAddrFetchPage + pageOffset;
-      if (pAddr >= BX_MEM(0)->get_memory_len()) {
+      if (! BX_MEM(0)->is_ram(pAddr)) {
         BX_PANIC(("prefetch: running in bogus memory, pAddr=0x" FMT_PHY_ADDRX, pAddr));
       }
       else {
