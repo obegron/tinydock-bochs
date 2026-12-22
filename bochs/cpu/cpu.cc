@@ -67,6 +67,8 @@ enum { Dispatch, LookupMiss, LinkAttempt, LinkedHit, Relink, LinkMiss,
        LinkEvent, LinkDepth, LinkTimer, LinkPrefetch, TraceCounterCount };
 Bit64u counters[TraceCounterCount];
 }
+Bit64u td_pool_flushes = 0;
+extern "C" EMSCRIPTEN_KEEPALIVE Bit64u *td_pool_flush_count() { return &td_pool_flushes; }
 extern "C" EMSCRIPTEN_KEEPALIVE Bit64u *td_trace_stats() { return counters; }
 #define TD_COUNT(id) (++counters[id])
 #else

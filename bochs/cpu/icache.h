@@ -111,7 +111,16 @@ extern bxPageWriteStampTable pageWriteStampTable;
 #else
 #define BxICacheEntries (64 * 1024)
 #endif
+// Decoded instructions of all traces. Everything is dropped when it is full.
+#ifdef TD_ICACHE_POOL
+#define BxICacheMemPool TD_ICACHE_POOL
+#else
 #define BxICacheMemPool (576 * 1024)
+#endif
+
+#if defined(__EMSCRIPTEN__) && TD_TRACE_STATS
+extern Bit64u td_pool_flushes;
+#endif
 
 struct bxICacheEntry_c
 {
@@ -167,6 +176,9 @@ public:
   {
     // took +1 garbend for instruction chaining speedup (end-of-trace opcode)
     if ((mpindex + BX_MAX_TRACE_LENGTH + 1) > BxICacheMemPool) {
+#if defined(__EMSCRIPTEN__) && TD_TRACE_STATS
+      td_pool_flushes++;
+#endif
       flushICacheEntries();
     }
     e->i = &mpool[mpindex];
