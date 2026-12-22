@@ -114,6 +114,24 @@ private:
   Bit8u   flash_wsm_state;
 
   Bit32u used_blocks;
+
+#if defined(EMSCRIPTEN)
+  // Guest RAM larger than the host allocation: blocks not in use move to
+  // memory outside the WASM heap (Module.tdOverflow in misc_mem.cc).
+  bool    overflow;
+  Bit32u  block_shift;
+  Bit32u  hand;            // next allocated slot to consider for eviction
+  Bit32u  touch;           // counts get_vector() calls
+  Bit32u  *slot_block;     // block held by each allocated slot
+  Bit32u  *slot_touch;     // touch at the last get_vector() for the slot
+  Bit8u   *slot_ref;       // used since the hand last passed
+  Bit32u  *overflow_slot;  // per block, OVERFLOW_NONE when not stored
+  Bit32u  *overflow_free;  // stack of released overflow slots
+  Bit32u  overflow_nfree, overflow_slots;
+  Bit32u  evictions, eviction_scans;
+
+  BX_MEM_SMF void   evict_block(Bit32u block);
+#endif
 #if BX_LARGE_RAMFILE
   static Bit8u * const swapped_out; // NULL; // (NULL - sizeof(Bit8u));
   Bit32u  next_swapout_idx;
@@ -174,6 +192,12 @@ public:
   BX_MEM_SMF bool unregisterMemoryHandlers(void *param, bx_phy_address begin_addr, bx_phy_address end_addr);
 
   BX_MEM_SMF Bit64u  get_memory_len(void);
+#if defined(EMSCRIPTEN)
+  double overflow_stat(int what) const {
+    if (!overflow) return 0;
+    return what == 0 ? evictions : what == 1 ? eviction_scans : (double)(overflow_slots - overflow_nfree) * block_size;
+  }
+#endif
   BX_MEM_SMF void allocate_block(Bit32u index);
   BX_MEM_SMF Bit8u* alloc_vector_aligned(Bit64u bytes, Bit64u alignment);
 

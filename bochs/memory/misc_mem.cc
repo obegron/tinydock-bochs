@@ -150,6 +150,24 @@ void BX_MEM_C::init_memory(Bit64u guest, Bit64u host, Bit32u block_size)
     BX_MEM_THIS used_blocks = 0;
   }
 
+#if defined(EMSCRIPTEN)
+  BX_MEM_THIS overflow = guest > host;
+  if (BX_MEM_THIS overflow) {
+    Bit32u slots = (Bit32u)(host / block_size);
+    BX_MEM_THIS block_shift = 0;
+    while ((1u << BX_MEM_THIS block_shift) < block_size) BX_MEM_THIS block_shift++;
+    BX_MEM_THIS hand = BX_MEM_THIS touch = 0;
+    BX_MEM_THIS slot_block = new Bit32u[slots]();
+    BX_MEM_THIS slot_touch = new Bit32u[slots]();
+    BX_MEM_THIS slot_ref = new Bit8u[slots]();
+    BX_MEM_THIS overflow_slot = new Bit32u[num_blocks];
+    memset(BX_MEM_THIS overflow_slot, 0xff, num_blocks * sizeof(Bit32u));
+    BX_MEM_THIS overflow_free = new Bit32u[num_blocks];
+    BX_MEM_THIS overflow_nfree = BX_MEM_THIS overflow_slots = 0;
+    BX_MEM_THIS evictions = BX_MEM_THIS eviction_scans = 0;
+  }
+#endif
+
   BX_MEM_THIS memory_handlers = new struct memory_handler_struct *[BX_MEM_HANDLERS];
   for (idx = 0; idx < BX_MEM_HANDLERS; idx++)
     BX_MEM_THIS memory_handlers[idx] = NULL;
@@ -186,6 +204,14 @@ Bit8u* BX_MEM_C::get_vector(bx_phy_address addr)
 #endif
     allocate_block(block);
 
+#if defined(EMSCRIPTEN)
+  if (BX_MEM_THIS overflow) {
+    Bit32u slot = (Bit32u)(BX_MEM_THIS blocks[block] - BX_MEM_THIS vector) >> BX_MEM_THIS block_shift;
+    BX_MEM_THIS slot_ref[slot] = 1;
+    BX_MEM_THIS slot_touch[slot] = ++BX_MEM_THIS touch;
+  }
+#endif
+
   return BX_MEM_THIS blocks[block] + (Bit32u)(addr & (BX_MEM_THIS block_size-1));
 }
 
@@ -201,6 +227,70 @@ void BX_MEM_C::read_block(Bit32u block)
   if ((fread(BX_MEM_THIS blocks[block], BX_MEM_THIS block_size, 1, BX_MEM_THIS overflow_file) != 1) &&
       (!feof(BX_MEM_THIS overflow_file)))
     BX_PANIC(("FATAL ERROR: Could not read from 0x" FMT_LL "x in memory overflow file!", block_address));
+}
+#endif
+
+#if defined(EMSCRIPTEN)
+#include <emscripten/emscripten.h>
+
+EM_JS(void, td_overflow_copy, (Bit32u slot, Bit8u *ptr, Bit32u size, int store), {
+  // 64 MiB chunks, so memory is only taken as the guest needs it
+  const chunk = 67108864, n = chunk / size, chunks = Module.tdOverflow ??= [];
+  slot >>>= 0; ptr >>>= 0;
+  const c = chunks[Math.floor(slot / n)] ??= new Uint8Array(chunk);
+  const at = (slot % n) * size;
+  if (store) c.set(HEAPU8.subarray(ptr, ptr + size), at);
+  else HEAPU8.set(c.subarray(at, at + size), ptr);
+});
+
+static const Bit32u OVERFLOW_NONE = 0xffffffff;
+// A host pointer stays usable for this many later lookups, so an instruction
+// can finish with one while its other operands and page walks bring blocks in.
+static const Bit32u OVERFLOW_GRACE = 256;
+
+// Bring block in, in place of one that was not used recently.
+void BX_MEM_C::evict_block(Bit32u block)
+{
+  const Bit32u slots = BX_MEM_THIS used_blocks, size = BX_MEM_THIS block_size;
+  Bit32u slot, scanned = 0;
+  Bit8u *buffer;
+  for (;;) {
+    if (scanned++ > 4 * slots) {
+      printf("tinydock: no guest RAM block can move out of the WASM heap\n");
+      abort();
+    }
+    slot = BX_MEM_THIS hand;
+    if (++BX_MEM_THIS hand == slots) BX_MEM_THIS hand = 0;
+    if (BX_MEM_THIS touch - BX_MEM_THIS slot_touch[slot] < OVERFLOW_GRACE) continue;
+    if (BX_MEM_THIS slot_ref[slot]) { BX_MEM_THIS slot_ref[slot] = 0; continue; }
+    buffer = BX_MEM_THIS vector + ((bx_ptr_equiv_t)slot << BX_MEM_THIS block_shift);
+    if (BX_CPU(0)->check_addr_in_tlb_buffers(buffer, buffer + size)) continue;
+    break;
+  }
+  BX_MEM_THIS evictions++;
+  BX_MEM_THIS eviction_scans += scanned;
+
+  Bit32u out = BX_MEM_THIS overflow_nfree ? BX_MEM_THIS overflow_free[--BX_MEM_THIS overflow_nfree]
+                                          : BX_MEM_THIS overflow_slots++;
+  td_overflow_copy(out, buffer, size, 1);
+  BX_MEM_THIS overflow_slot[BX_MEM_THIS slot_block[slot]] = out;
+  BX_MEM_THIS blocks[BX_MEM_THIS slot_block[slot]] = NULL;
+
+  Bit32u in = BX_MEM_THIS overflow_slot[block];
+  if (in == OVERFLOW_NONE) {
+    memset(buffer, 0, size);
+  } else {
+    td_overflow_copy(in, buffer, size, 0);
+    BX_MEM_THIS overflow_free[BX_MEM_THIS overflow_nfree++] = in;
+    BX_MEM_THIS overflow_slot[block] = OVERFLOW_NONE;
+  }
+  BX_MEM_THIS slot_block[slot] = block;
+  BX_MEM_THIS blocks[block] = buffer;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE double td_overflow_stat(int what)
+{
+  return BX_MEM(0)->overflow_stat(what);
 }
 #endif
 
@@ -261,6 +351,15 @@ void BX_MEM_C::allocate_block(Bit32u block)
   }
 #else
   // Legacy default allocator
+#if defined(EMSCRIPTEN)
+  if (BX_MEM_THIS overflow) {
+    if (BX_MEM_THIS used_blocks >= max_blocks) {
+      evict_block(block);
+      return;
+    }
+    BX_MEM_THIS slot_block[BX_MEM_THIS used_blocks] = block;
+  }
+#endif
   if (BX_MEM_THIS used_blocks >= max_blocks) {
     BX_PANIC(("FATAL ERROR: all available memory is already allocated !"));
   }
@@ -347,6 +446,8 @@ void BX_MEM_C::register_state()
 #endif
   BXRS_DEC_PARAM_FIELD(list, used_blocks, BX_MEM_THIS used_blocks);
 
+#if !defined(EMSCRIPTEN)
+  // tinydock snapshots the WASM heap and does not use Bochs' own save state.
   bx_list_c *mapping = new bx_list_c(list, "mapping");
   for (Bit32u blk=0; blk < num_blocks; blk++) {
     sprintf(param_name, "blk%d", blk);
@@ -354,6 +455,7 @@ void BX_MEM_C::register_state()
     param->set_base(BASE_DEC);
     param->set_sr_handlers(this, memory_param_save_handler, memory_param_restore_handler);
   }
+#endif
   bx_list_c *memtype = new bx_list_c(list, "memtype");
   for (int i = 0; i <= BX_MEM_AREA_F0000; i++) {
     sprintf(param_name, "%d_r", i);

@@ -4349,7 +4349,7 @@ public: // for now...
 #if BX_SUPPORT_SVM
   BX_SMF bool dbg_translate_guest_physical_npt(bx_phy_address guest_paddr, bx_phy_address *phy, bool verbose = 0);
 #endif
-#if BX_LARGE_RAMFILE
+#if BX_LARGE_RAMFILE || defined(EMSCRIPTEN)
   BX_SMF bool check_addr_in_tlb_buffers(const Bit8u *addr, const Bit8u *end);
 #endif
   BX_SMF void atexit(void);

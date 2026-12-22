@@ -2731,9 +2731,13 @@ bx_hostpageaddr_t BX_CPU_C::getHostMemAddr(bx_phy_address paddr, unsigned rw)
   return (bx_hostpageaddr_t) BX_MEM(0)->getHostMemAddr(BX_CPU_THIS, paddr, rw);
 }
 
-#if BX_LARGE_RAMFILE
+#if BX_LARGE_RAMFILE || defined(EMSCRIPTEN)
 bool BX_CPU_C::check_addr_in_tlb_buffers(const Bit8u *addr, const Bit8u *end)
 {
+  // The fetch and stack windows can outlive their TLB entries.
+  if (BX_CPU_THIS_PTR eipFetchPtr >= addr && BX_CPU_THIS_PTR eipFetchPtr < end) return true;
+  if (BX_CPU_THIS_PTR espHostPtr >= addr && BX_CPU_THIS_PTR espHostPtr < end) return true;
+
 #if BX_SUPPORT_VMX
   if (BX_CPU_THIS_PTR vmcshostptr) {
     if ((BX_CPU_THIS_PTR vmcshostptr >= (const bx_hostpageaddr_t)addr) &&
