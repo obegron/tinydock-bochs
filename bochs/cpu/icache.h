@@ -192,6 +192,7 @@ public:
   BX_CPP_INLINE void handleSMC(bx_phy_address pAddr, Bit32u mask);
 
   BX_CPP_INLINE void flushICacheEntries(void);
+  BX_CPP_INLINE void invalidatePageSplitICacheEntries(void);
 
   BX_CPP_INLINE bxICacheEntry_c* get_entry(bx_phy_address pAddr, unsigned fetchModeMask)
   {
@@ -209,6 +210,10 @@ public:
 
   BX_CPP_INLINE bool breakLinks()
   {
+    // Entries are found by the physical address of their first page only, and
+    // the second page might be mapped elsewhere now.
+    invalidatePageSplitICacheEntries();
+
     // break all links bewteen traces
     if (++traceLinkTimeStamp == 0xffffffff) {
       flushICacheEntries();
@@ -279,6 +284,17 @@ BX_CPP_INLINE void bxICache_c::handleSMC(bx_phy_address pAddr, Bit32u mask)
       }
     }
   }
+}
+
+BX_CPP_INLINE void bxICache_c::invalidatePageSplitICacheEntries(void)
+{
+  for (unsigned i=0;i<BX_ICACHE_PAGE_SPLIT_ENTRIES;i++) {
+    if (pageSplitIndex[i].ppf != BX_ICACHE_INVALID_PHY_ADDRESS) {
+      pageSplitIndex[i].ppf = BX_ICACHE_INVALID_PHY_ADDRESS;
+      flushSMC(pageSplitIndex[i].e);
+    }
+  }
+  nextPageSplitIndex = 0;
 }
 
 extern void flushICaches(void);
