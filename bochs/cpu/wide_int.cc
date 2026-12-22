@@ -23,43 +23,18 @@
 
 #include "wide_int.h"
 
-static unsigned partial_add(Bit32u *sum, Bit32u b)
-{
-  Bit32u t = *sum;
-  *sum += b;
-  return (*sum < t);
-}
-
 void long_mul(Bit128u *product, Bit64u op1, Bit64u op2)
 {
-  Bit32u op_1[2],op_2[2];
-  Bit32u result[5];
-  Bit64u nn;
-  unsigned c;
+  Bit64u a0 = (Bit32u) op1, a1 = op1 >> 32;
+  Bit64u b0 = (Bit32u) op2, b1 = op2 >> 32;
 
-  int i,j,k;
+  // None of these sums can overflow 64 bits.
+  Bit64u low = a0 * b0;
+  Bit64u mid = a1 * b0 + (low >> 32);
+  Bit64u mid2 = a0 * b1 + (Bit32u) mid;
 
-  op_1[0] = (Bit32u)(op1 & 0xffffffff);
-  op_1[1] = (Bit32u)(op1 >> 32);
-  op_2[0] = (Bit32u)(op2 & 0xffffffff);
-  op_2[1] = (Bit32u)(op2 >> 32);
-
-  for (i = 0; i < 4; i++) result[i] = 0;
-
-  for (i = 0; i < 2; i++) {
-    for (j = 0; j < 2; j++) {
-      nn = (Bit64u) op_1[i] * (Bit64u) op_2[j];
-      k = i + j;
-      c = partial_add(&result[k++], (Bit32u)(nn & 0xffffffff));
-      c = partial_add(&result[k++], (Bit32u)(nn >> 32) + c);
-      while (k < 4 && c != 0) {
-        c = partial_add(&result[k++], c);
-      }
-    }
-  }
-
-  product->lo = result[0] + ((Bit64u) result[1] << 32);
-  product->hi = result[2] + ((Bit64u) result[3] << 32);
+  product->lo = (mid2 << 32) | (Bit32u) low;
+  product->hi = a1 * b1 + (mid >> 32) + (mid2 >> 32);
 }
 
 void long_neg(Bit128s *n)
@@ -72,126 +47,87 @@ void long_neg(Bit128s *n)
 
 void long_imul(Bit128s *product, Bit64s op1, Bit64s op2)
 {
-  unsigned s1,s2;
+  Bit128u result;
+  long_mul(&result, (Bit64u) op1, (Bit64u) op2);
 
-  if ((s1 = (op1 < 0))) op1 = -op1;
-  if ((s2 = (op2 < 0))) op2 = -op2;
-  long_mul((Bit128u*)product,(Bit64u)op1,(Bit64u)op2);
-  if (s1 ^ s2)
-    long_neg(product);
+  // A negative operand was read as 2^64 too much.
+  if (op1 < 0) result.hi -= (Bit64u) op2;
+  if (op2 < 0) result.hi -= (Bit64u) op1;
+
+  product->lo = result.lo;
+  product->hi = result.hi;
 }
 
-void long_shl(Bit128u *a)
+// Divide hi:lo by divisor, with hi < divisor, so that the quotient fits in
+// 64 bits. Knuth's algorithm D with two 32-bit quotient digits.
+static Bit64u div_128_by_64(Bit64u hi, Bit64u lo, Bit64u divisor, Bit64u *remainder)
 {
-  Bit64u c = a->lo >> 63;
-  a->lo <<= 1;
-  a->hi <<= 1;
-  a->hi |= c;
-}
-
-void long_shr(Bit128u *a)
-{
-  Bit64u c;
-  c = a->hi << 63;
-  a->hi >>= 1;
-  a->lo >>= 1;
-  a->lo |= c;
-}
-
-unsigned long_sub(Bit128u *a,Bit128u *b)
-{
-  Bit64u t = a->lo;
-  a->lo -= b->lo;
-  int c = (a->lo > t);
-  t = a -> hi;
-  a->hi -= b->hi + c;
-  return(a->hi > t);
-}
-
-int long_le(Bit128u *a,Bit128u *b)
-{
-  if (a->hi == b->hi) {
-    return(a->lo <= b->lo);
-  } else {
-    return(a->hi <= b->hi);
+  const Bit64u base = BX_CONST64(1) << 32;
+  int shift = 0;
+  while (!(divisor >> 63)) {
+    divisor <<= 1;
+    shift++;
   }
+  if (shift) {
+    hi = (hi << shift) | (lo >> (64 - shift));
+    lo <<= shift;
+  }
+
+  Bit64u d1 = divisor >> 32, d0 = (Bit32u) divisor;
+  Bit64u n1 = lo >> 32, n0 = (Bit32u) lo;
+
+  Bit64u q1 = hi / d1, r = hi - q1 * d1;
+  while (q1 >= base || q1 * d0 > ((r << 32) | n1)) {
+    q1--;
+    r += d1;
+    if (r >= base) break;
+  }
+  Bit64u n = ((hi << 32) | n1) - q1 * divisor;
+
+  Bit64u q0 = n / d1;
+  r = n - q0 * d1;
+  while (q0 >= base || q0 * d0 > ((r << 32) | n0)) {
+    q0--;
+    r += d1;
+    if (r >= base) break;
+  }
+
+  *remainder = (((n << 32) | n0) - q0 * divisor) >> shift;
+  return (q1 << 32) + q0;
 }
 
+// The caller has checked that the divisor is not zero.
 void long_div(Bit128u *quotient,Bit64u *remainder,const Bit128u *dividend,Bit64u divisor)
 {
-  /*
-  n := 0;
-  while (divisor <= dividend) do
-    inc(n);
-    divisor := divisor * 2;
-  end;
-  quotient := 0;
-  while n > 0 do
-    divisor := divisor div 2;
-    quotient := quotient * 2;
-    temp := dividend;
-    dividend := dividend - divisor;
-    if temp > dividend then
-      dividend := temp;
-    else
-      inc(quotient);
-    end;
-    dec(n);
-  end;
-  remainder := dividend;
-  */
+  Bit64u hi = dividend->hi, lo = dividend->lo;
 
-  Bit128u d,acc,q,temp;
-  int n,c;
-
-  d.lo = divisor;
-  d.hi = 0;
-  acc.lo = dividend->lo;
-  acc.hi = dividend->hi;
-  q.lo = 0;
-  q.hi = 0;
-  n = 0;
-
-  while (long_le(&d,&acc) && n < 128) {
-    long_shl(&d);
-    n++;
+  // Nearly all divisions have a dividend of 64 bits.
+  if (hi == 0) {
+    quotient->hi = 0;
+    quotient->lo = lo / divisor;
+    *remainder = lo % divisor;
+    return;
   }
 
-  while (n > 0) {
-    long_shr(&d);
-    long_shl(&q);
-    temp.lo = acc.lo;
-    temp.hi = acc.hi;
-    c = long_sub(&acc,&d);
-    if (c) {
-      acc.lo = temp.lo;
-      acc.hi = temp.hi;
-    } else {
-      q.lo++;
-    }
-    n--;
-  }
-
-  *remainder = acc.lo;
-  quotient->lo  = q.lo;
-  quotient->hi  = q.hi;
+  quotient->hi = hi / divisor;
+  quotient->lo = div_128_by_64(hi % divisor, lo, divisor, remainder);
 }
 
 void long_idiv(Bit128s *quotient,Bit64s *remainder,Bit128s *dividend,Bit64s divisor)
 {
-  unsigned s1,s2;
-  Bit128s temp;
+  // Bit128s and Bit128u are different types, so copy instead of casting.
+  bool s1 = dividend->hi < 0, s2 = divisor < 0;
+  Bit128s temp = *dividend;
+  if (s1) long_neg(&temp);
 
-  temp = *dividend;
-  if ((s1 = (temp.hi < 0))) {
-    long_neg(&temp);
-  }
-  if ((s2 = (divisor < 0))) divisor = -divisor;
-  long_div((Bit128u*)quotient,(Bit64u*)remainder,(Bit128u*)&temp,divisor);
-  if (s1 ^ s2) {
-    long_neg(quotient);
-  }
-  if (s1) {
-    *remainder = -*remainder;
-  }
+  Bit128u n, q;
+  Bit64u r;
+  n.lo = temp.lo;
+  n.hi = (Bit64u) temp.hi;
+  long_div(&q, &r, &n, s2 ? 0 - (Bit64u) divisor : (Bit64u) divisor);
+
+  quotient->lo = q.lo;
+  quotient->hi = (Bit64s) q.hi;
+  if (s1 != s2) long_neg(quotient);
+  *remainder = (Bit64s)(s1 ? 0 - r : r);
 }

@@ -192,84 +192,37 @@ BX_CPP_INLINE void AES_InverseSubstituteBytes(BxPackedXmmRegister &state)
     state.xmmubyte(i) = inverse_sbox_transformation[state.xmmubyte(i)];
 }
 
-/*
- * Galois Field multiplication of a by b, modulo m.
- * Just like arithmetic multiplication, except that additions and
- * subtractions are replaced by XOR.
- * The code was taken from: http://www.darkside.com.au/ice/index.html
- */
-
-BX_CPP_INLINE unsigned gf_mul(unsigned a, unsigned b)
+// Multiply each of the four bytes of a column by 2 in GF(2^8).
+BX_CPP_INLINE Bit32u AES_Double(Bit32u x)
 {
-  unsigned res = 0, m = 0x11b;
-
-  while (b) {
-    if (b & 1)
-      res ^= a;
-
-    a <<= 1;
-    b >>= 1;
-
-    if (a >= 256)
-      a ^= m;
-  }
-
-  return res;
+  return ((x & 0x7f7f7f7f) << 1) ^ (((x >> 7) & 0x01010101) * 0x1b);
 }
 
-#define AES_STATE(s,a,b) (s.xmmubyte((b)*4+(a)))
+BX_CPP_INLINE Bit32u AES_Rotate(Bit32u x, unsigned count)
+{
+  return (x >> count) | (x << (32 - count));
+}
+
+// Each output byte is 2*a0 ^ 3*a1 ^ a2 ^ a3, starting at its own row.
+BX_CPP_INLINE Bit32u AES_MixColumn(Bit32u x)
+{
+  Bit32u x2 = AES_Double(x);
+  return x2 ^ AES_Rotate(x ^ x2, 8) ^ AES_Rotate(x, 16) ^ AES_Rotate(x, 24);
+}
 
 static void AES_MixColumns(BxPackedXmmRegister &state)
 {
-  BxPackedXmmRegister tmp = state;
-
-  for(int j=0; j<4; j++) {
-    AES_STATE(state, 0, j) = gf_mul(0x2, AES_STATE(tmp, 0, j)) ^
-                             gf_mul(0x3, AES_STATE(tmp, 1, j)) ^
-                             AES_STATE(tmp, 2, j) ^
-                             AES_STATE(tmp, 3, j);
-
-    AES_STATE(state, 1, j) = AES_STATE(tmp, 0, j) ^
-                             gf_mul(0x2, AES_STATE(tmp, 1, j)) ^
-                             gf_mul(0x3, AES_STATE(tmp, 2, j)) ^
-                             AES_STATE(tmp, 3, j);
-
-    AES_STATE(state, 2, j) = AES_STATE(tmp, 0, j) ^
-                             AES_STATE(tmp, 1, j) ^
-                             gf_mul(0x2, AES_STATE(tmp, 2, j)) ^
-                             gf_mul(0x3, AES_STATE(tmp, 3, j));
-
-    AES_STATE(state, 3, j) = gf_mul(0x3, AES_STATE(tmp, 0, j)) ^
-                             AES_STATE(tmp, 1, j) ^
-                             AES_STATE(tmp, 2, j) ^
-                             gf_mul(0x2, AES_STATE(tmp, 3, j));
-  }
+  for(int j=0; j<4; j++)
+    state.xmm32u(j) = AES_MixColumn(state.xmm32u(j));
 }
 
+// The inverse matrix is the forward one times (5, 0, 4, 0).
 static void AES_InverseMixColumns(BxPackedXmmRegister &state)
 {
-  BxPackedXmmRegister tmp = state;
-
   for(int j=0; j<4; j++) {
-    AES_STATE(state, 0, j) = gf_mul(0xE, AES_STATE(tmp, 0, j)) ^
-                             gf_mul(0xB, AES_STATE(tmp, 1, j)) ^
-                             gf_mul(0xD, AES_STATE(tmp, 2, j)) ^
-                             gf_mul(0x9, AES_STATE(tmp, 3, j));
-
-    AES_STATE(state, 1, j) = gf_mul(0x9, AES_STATE(tmp, 0, j)) ^
-                             gf_mul(0xE, AES_STATE(tmp, 1, j)) ^
-                             gf_mul(0xB, AES_STATE(tmp, 2, j)) ^
-                             gf_mul(0xD, AES_STATE(tmp, 3, j));
-
-    AES_STATE(state, 2, j) = gf_mul(0xD, AES_STATE(tmp, 0, j)) ^
-                             gf_mul(0x9, AES_STATE(tmp, 1, j)) ^
-                             gf_mul(0xE, AES_STATE(tmp, 2, j)) ^
-                             gf_mul(0xB, AES_STATE(tmp, 3, j));
-
-    AES_STATE(state, 3, j) = gf_mul(0xB, AES_STATE(tmp, 0, j)) ^
-                             gf_mul(0xD, AES_STATE(tmp, 1, j)) ^
-                             gf_mul(0x9, AES_STATE(tmp, 2, j)) ^
-                             gf_mul(0xE, AES_STATE(tmp, 3, j));
+    Bit32u x = state.xmm32u(j);
+    x ^= AES_Double(AES_Double(x ^ AES_Rotate(x, 16)));
+    state.xmm32u(j) = AES_MixColumn(x);
   }
 }
 

@@ -30,93 +30,71 @@
 
 // 3-byte opcodes
 
-const Bit64u CRC32_POLYNOMIAL = BX_CONST64(0x11edc6f41);
+// CRC-32C (Castagnoli) over the reflected polynomial. table[n][b] is the CRC
+// of byte b followed by n zero bytes, so 8 bytes take 8 lookups.
+static struct CRC32C_Table {
+  Bit32u table[8][256];
 
-// primitives for CRC32 usage
-BX_CPP_INLINE Bit8u BitReflect8(Bit8u val8)
-{
-  return ((val8 & 0x80) >> 7) |
-         ((val8 & 0x40) >> 5) |
-         ((val8 & 0x20) >> 3) |
-         ((val8 & 0x10) >> 1) |
-         ((val8 & 0x08) << 1) |
-         ((val8 & 0x04) << 3) |
-         ((val8 & 0x02) << 5) |
-         ((val8 & 0x01) << 7);
-}
-
-BX_CPP_INLINE Bit16u BitReflect16(Bit16u val16)
-{
-  return ((Bit16u)(BitReflect8(val16 & 0xff)) << 8) | BitReflect8(val16 >> 8);
-}
-
-BX_CPP_INLINE Bit32u BitReflect32(Bit32u val32)
-{
-  return ((Bit32u)(BitReflect16(val32 & 0xffff)) << 16) | BitReflect16(val32 >> 16);
-}
-
-static Bit32u mod2_64bit(Bit64u divisor, Bit64u dividend)
-{
-  Bit64u remainder = dividend >> 32;
-
-  for (int bitpos=31; bitpos>=0; bitpos--) {
-    // copy one more bit from the dividend
-    remainder = (remainder << 1) | ((dividend >> bitpos) & 1);
-
-    // if MSB is set, then XOR divisor and get new remainder
-    if (((remainder >> 32) & 1) == 1) {
-      remainder ^= divisor;
+  CRC32C_Table()
+  {
+    for (unsigned b=0; b<256; b++) {
+      Bit32u crc = b;
+      for (int bit=0; bit<8; bit++)
+        crc = (crc >> 1) ^ ((crc & 1) ? 0x82f63b78 : 0);
+      table[0][b] = crc;
+    }
+    for (unsigned n=1; n<8; n++) {
+      for (unsigned b=0; b<256; b++)
+        table[n][b] = (table[n-1][b] >> 8) ^ table[0][table[n-1][b] & 0xff];
     }
   }
+} crc32c;
 
-  return (Bit32u) remainder;
+BX_CPP_INLINE Bit32u crc32c_byte(Bit32u crc, Bit8u value)
+{
+  return (crc >> 8) ^ crc32c.table[0][(crc ^ value) & 0xff];
+}
+
+BX_CPP_INLINE Bit32u crc32c_dword(Bit32u crc, Bit32u value)
+{
+  value ^= crc;
+  return crc32c.table[3][value & 0xff] ^ crc32c.table[2][(value >> 8) & 0xff] ^
+         crc32c.table[1][(value >> 16) & 0xff] ^ crc32c.table[0][value >> 24];
+}
+
+BX_CPP_INLINE Bit32u crc32c_qword(Bit32u crc, Bit64u value)
+{
+  Bit32u lo = crc ^ (Bit32u) value, hi = (Bit32u)(value >> 32);
+  return crc32c.table[7][lo & 0xff] ^ crc32c.table[6][(lo >> 8) & 0xff] ^
+         crc32c.table[5][(lo >> 16) & 0xff] ^ crc32c.table[4][lo >> 24] ^
+         crc32c.table[3][hi & 0xff] ^ crc32c.table[2][(hi >> 8) & 0xff] ^
+         crc32c.table[1][(hi >> 16) & 0xff] ^ crc32c.table[0][hi >> 24];
 }
 
 void BX_CPP_AttrRegparmN(1) BX_CPU_C::CRC32_GdEbR(bxInstruction_c *i)
 {
-  Bit8u op1 = BX_READ_8BIT_REGx(i->src(), i->extend8bitL());
+  Bit32u crc = BX_READ_32BIT_REG(i->dst());
 
-  Bit32u op2 = BX_READ_32BIT_REG(i->dst());
-  op2 = BitReflect32(op2);
-
-  Bit64u tmp1 = ((Bit64u) BitReflect8 (op1)) << 32;
-  Bit64u tmp2 = ((Bit64u) op2) <<  8;
-  Bit64u tmp3 = tmp1 ^ tmp2;
-  op2 = mod2_64bit(CRC32_POLYNOMIAL, tmp3);
-
-  BX_WRITE_32BIT_REGZ(i->dst(), BitReflect32(op2));
+  BX_WRITE_32BIT_REGZ(i->dst(), crc32c_byte(crc, BX_READ_8BIT_REGx(i->src(), i->extend8bitL())));
 
   BX_NEXT_INSTR(i);
 }
 
 void BX_CPP_AttrRegparmN(1) BX_CPU_C::CRC32_GdEwR(bxInstruction_c *i)
 {
-  Bit32u op2 = BX_READ_32BIT_REG(i->dst());
-  op2 = BitReflect32(op2);
-  Bit16u op1 = BX_READ_16BIT_REG(i->src());
+  Bit32u crc = BX_READ_32BIT_REG(i->dst());
 
-  Bit64u tmp1 = ((Bit64u) BitReflect16(op1)) << 32;
-  Bit64u tmp2 = ((Bit64u) op2) << 16;
-  Bit64u tmp3 = tmp1 ^ tmp2;
-  op2 = mod2_64bit(CRC32_POLYNOMIAL, tmp3);
-
-  BX_WRITE_32BIT_REGZ(i->dst(), BitReflect32(op2));
+  Bit16u value = BX_READ_16BIT_REG(i->src());
+  BX_WRITE_32BIT_REGZ(i->dst(), crc32c_byte(crc32c_byte(crc, value & 0xff), value >> 8));
 
   BX_NEXT_INSTR(i);
 }
 
 void BX_CPP_AttrRegparmN(1) BX_CPU_C::CRC32_GdEdR(bxInstruction_c *i)
 {
-  Bit32u op2 = BX_READ_32BIT_REG(i->dst());
-  op2 = BitReflect32(op2);
-  Bit32u op1 = BX_READ_32BIT_REG(i->src());
+  Bit32u crc = BX_READ_32BIT_REG(i->dst());
 
-  Bit64u tmp1 = ((Bit64u) BitReflect32(op1)) << 32;
-  Bit64u tmp2 = ((Bit64u) op2) << 32;
-  Bit64u tmp3 = tmp1 ^ tmp2;
-  op2 = mod2_64bit(CRC32_POLYNOMIAL, tmp3);
-
-  BX_WRITE_32BIT_REGZ(i->dst(), BitReflect32(op2));
+  BX_WRITE_32BIT_REGZ(i->dst(), crc32c_dword(crc, BX_READ_32BIT_REG(i->src())));
 
   BX_NEXT_INSTR(i);
 }
@@ -125,20 +103,9 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::CRC32_GdEdR(bxInstruction_c *i)
 
 void BX_CPP_AttrRegparmN(1) BX_CPU_C::CRC32_GdEqR(bxInstruction_c *i)
 {
-  Bit32u op2 = BX_READ_32BIT_REG(i->dst());
-  op2 = BitReflect32(op2);
-  Bit64u op1 = BX_READ_64BIT_REG(i->src());
+  Bit32u crc = BX_READ_32BIT_REG(i->dst());
 
-  Bit64u tmp1 = ((Bit64u) BitReflect32(op1 & 0xffffffff)) << 32;
-  Bit64u tmp2 = ((Bit64u) op2) << 32;
-  Bit64u tmp3 = tmp1 ^ tmp2;
-  op2  = mod2_64bit(CRC32_POLYNOMIAL, tmp3);
-  tmp1 = ((Bit64u) BitReflect32(op1 >> 32)) << 32;
-  tmp2 = ((Bit64u) op2) << 32;
-  tmp3 = tmp1 ^ tmp2;
-  op2  = mod2_64bit(CRC32_POLYNOMIAL, tmp3);
-
-  BX_WRITE_32BIT_REGZ(i->dst(), BitReflect32(op2));
+  BX_WRITE_32BIT_REGZ(i->dst(), crc32c_qword(crc, BX_READ_64BIT_REG(i->src())));
 
   BX_NEXT_INSTR(i);
 }
