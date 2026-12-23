@@ -27,6 +27,7 @@
 #include "memory/memory-bochs.h"
 #include "pc_system.h"
 #include "cpustats.h"
+#include "tdjit.h"
 
 #include "param_names.h"
 #include "gui/siminterface.h"
@@ -144,6 +145,9 @@ int BX_CPU_C::cpu_loop(void)
 #if BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS
     for(;;) {
       TD_COUNT(Dispatch);
+#if TD_JIT
+      { static Bit8u dispatches; if (++dispatches == 0) td_jit_sample(); }
+#endif
       // want to allow changing of the instruction inside instrumentation callback
       BX_INSTR_BEFORE_EXECUTION(BX_CPU_ID, i);
       if (BX_CPU_THIS_PTR async_event) {
@@ -318,6 +322,9 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::linkTrace(bxInstruction_c *i)
   TD_COUNT(LinkAttempt);
   if (BX_CPU_THIS_PTR async_event || ++linkDepth > BX_HANDLERS_CHAINING_MAX_DEPTH) {
     TD_COUNT(BX_CPU_THIS_PTR async_event ? LinkEvent : LinkDepth);
+#if TD_JIT
+    if (! BX_CPU_THIS_PTR async_event) td_jit_sample();
+#endif
     linkDepth = 0;
     return;
   }

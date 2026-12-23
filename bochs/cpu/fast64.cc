@@ -25,6 +25,7 @@
 #include "decoder/ia_opcodes.h"
 #include "decoder/fetchdecode.h"
 #define LOG_THIS BX_CPU_THIS_PTR
+#include "tdjit.h"
 
 #if BX_SUPPORT_X86_64 && BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS
 
@@ -623,7 +624,13 @@ void groupInstructions(bxInstruction_c *i, unsigned count)
 void ungroupInstruction(bxInstruction_c *i)
 {
   unsigned own = i->groupOwnLen;
-  if (own == 0) return;
+  if (own == 0) {
+#if TD_JIT
+    // the start of a compiled region
+    if ((Bit32u) i->execute1 >= td_jit_first_function) i->execute1 = usualHandler(i);
+#endif
+    return;
+  }
   i->execute1 = usualHandler(i);
   groupMoveRip(i, groupOpOf(i), (Bit32s) (i->ilen() - own), true);
   i->setILen(own);

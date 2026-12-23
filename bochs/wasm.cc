@@ -171,12 +171,14 @@ static Bit32u td_boot_read(void *this_ptr, Bit32u address, unsigned io_len);
 // from console_queue_char(), the size from Module.tdConsoleSize. Same entry
 // points as the JSLinux emulator, so the host glue can drive either.
 EM_JS(void, td_console_out, (const uint8_t *buf, int len), {
+  // With 2 GiB of guest RAM or more, addresses can arrive as negative numbers.
+  buf >>>= 0;
   if (Module.tdConsoleWrite) Module.tdConsoleWrite(HEAPU8.slice(buf, buf + len));
 });
 EM_JS(int, td_console_size, (int *w, int *h), {
   if (!Module.tdConsoleSize) return 0;
   const [cols, rows] = Module.tdConsoleSize();
-  HEAP32[w >> 2] = cols; HEAP32[h >> 2] = rows;
+  HEAP32[w >>> 2] = cols; HEAP32[h >>> 2] = rows;
   return 1;
 });
 

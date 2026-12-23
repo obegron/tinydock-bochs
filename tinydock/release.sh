@@ -16,6 +16,7 @@ pkg="$work/pkg/tinydock-bochs"
 mkdir -p "$pkg"
 cp "$work/out/bochs.js" "$work/out/bochs.wasm" "$work/out/BIOS-bochs-latest" \
    "$work/out/VGABIOS-lgpl-latest" "$work/out/tdboot.img" "$pkg/"
+cp -r "$work/out/jit" "$pkg/"
 cp bochs/COPYING "$pkg/COPYING.LGPL"
 cp bochs/tinyemu/MIT-LICENSE.txt "$pkg/TINYEMU-MIT-LICENSE.txt"
 cat > "$pkg/NOTICE" <<NOTE

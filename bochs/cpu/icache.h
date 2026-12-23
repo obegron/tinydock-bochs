@@ -38,6 +38,8 @@ public:
   }
  ~bxPageWriteStampTable() { delete [] fineGranularityMapping; }
 
+  const Bit32u *mapping() const { return fineGranularityMapping; }
+
   BX_CPP_INLINE static Bit32u hash(bx_phy_address pAddr) {
     // can share writeStamps between multiple pages if >32 bit phy address
     return ((Bit32u) pAddr) >> 12;
@@ -133,6 +135,12 @@ struct bxICacheEntry_c
 
 #define BX_MAX_TRACE_LENGTH 32
 
+#if TD_JIT
+extern Bit8u td_jit_pages[];
+extern Bit32u td_jit_flushes; // of all decoded code
+Bit32u td_jit_restart_links(void);
+#endif
+
 static const bx_phy_address BX_ICACHE_INVALID_PHY_ADDRESS = bx_phy_address(-1);
 
 BX_CPP_INLINE void flushSMC(bxICacheEntry_c *e)
@@ -164,7 +172,7 @@ public:
   int nextPageSplitIndex;
 
 public:
-  bxICache_c() { flushICacheEntries(); }
+  bxICache_c() { traceLinkTimeStamp = 0; flushICacheEntries(); }
 
   BX_CPP_INLINE static unsigned hash(bx_phy_address pAddr, unsigned fetchModeMask)
   {
@@ -251,7 +259,14 @@ BX_CPP_INLINE void bxICache_c::flushICacheEntries(void)
 
   mpindex = 0;
 
+#if TD_JIT
+  // Branches of compiled regions stay, so their links have to expire. The host
+  // frees all regions and starts over long before the stamps are used up.
+  td_jit_flushes++;
+  traceLinkTimeStamp = traceLinkTimeStamp < 0xfffffff0 ? traceLinkTimeStamp + 1 : td_jit_restart_links();
+#else
   traceLinkTimeStamp = 0;
+#endif
 }
 
 BX_CPP_INLINE void bxICache_c::handleSMC(bx_phy_address pAddr, Bit32u mask)
@@ -285,6 +300,17 @@ BX_CPP_INLINE void bxICache_c::handleSMC(bx_phy_address pAddr, Bit32u mask)
   }
 
   bxICacheEntry_c *e = get_entry(LPFOf(pAddr), 0);
+
+#if TD_JIT
+  // A trace that starts a compiled region has the lines of all its code in
+  // the mask, also lines before the start of the trace.
+  if (td_jit_pages[pAddrIndex & 0xffff]) {
+    for (unsigned index=0; index < 4096; index++, e++)
+      if (pAddrIndex == bxPageWriteStampTable::hash(e->pAddr) && (e->traceMask & mask) != 0)
+        flushSMC(e);
+    return;
+  }
+#endif
 
   // go over 32 "cache lines" of 128 byte each
   for (unsigned n=0; n < 32; n++) {

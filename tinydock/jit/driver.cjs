@@ -1,0 +1,210 @@
+"use strict";
+// Translates the guest code that runs most to WebAssembly while the guest runs.
+// The launcher starts it in the emulator's worker, and runs the slices with it:
+//   const jit = require("./jit/driver.cjs").start(Module, { limit, log });
+//   jit.run()      instead of Module._td_run()
+//   jit.capture()  before the memory is saved: takes everything out of it
+//   jit.set(), jit.report()  for tests and measurements
+// It chooses code from samples of where the guest is, has a helper thread
+// translate it, installs the result between slices, and frees what was not
+// used for longest.
+const path = require("node:path");
+const { Worker } = require("node:worker_threads");
+const { environment, COUNTERS } = require("./jit.cjs");
+const { Translator, setFlags } = require("./translate.cjs");
+const MB = 1 << 20, KEYS = 200000;
+// limit: MB of WebAssembly to keep; the compiled code is about four times that.
+// For tests: thread: false translates between slices, eager translates code
+// when it is decoded (1: of programs, 2: all), delay lets results arrive this
+// many ms late, and links is the number of TLB flushes after which to start over.
+const DEFAULTS = { on: true, limit: 48, threshold: 3, budget: 1000000, batch: 8, maxInstructions: 400,
+  thread: true, eager: 0, delay: 0, links: 0xc0000000, log() {} };
+
+class Driver {
+  constructor(M, options) {
+    this.M = M; this.memory = M.wasmMemory; this.table = M.wasmTable;
+    const { log, ...rest } = this.options = { ...DEFAULTS, ...options };
+    this.log = log; this.settings = rest; // what the helper thread gets
+    this.env = environment(M, rest);
+    this.imports = { e: { m: this.memory, t: this.table, link: M._td_jit_link, read: M._td_jit_read, dispatch: M._td_jit_dispatch } };
+    this.on = false;
+    // regions: how many there are per place; other code can come to the same place
+    this.counts = new Map(); this.regions = new Map(); this.asked = new Set();
+    this.samples = M._td_jit_samples() >>> 0;
+    this.base = this.table.length;          // the first place in the table for regions
+    this.modules = new Set(); this.total = 0; this.epoch = 0; this.aged = 0;
+    this.waiting = new Map(); this.id = 0;  // requested modules and their memory
+    this.places = []; this.retired = [];    // free places in the table, and those that old decoded code can still name
+    this.stats = { regions: 0, modules: 0, bytes: 0, generateMs: 0, compileMs: 0, guestInstructions: 0, blocks: 0, stepped: 0, rejected: 0, stale: 0, freed: 0, changed: 0, restarts: 0, errors: 0 };
+    M.tdJitTranslate = (pAddr, mode) => {
+      if (this.inside || !this.on) return;
+      this.inside = true; this.request([pAddr + mode * 2 ** 32], true); this.inside = false;
+    };
+    this.set(rest);
+  }
+  set(options) {
+    Object.assign(this.options, options);
+    const { on, eager, thread } = this.options;
+    if (on !== this.on) {
+      this.on = on;
+      // Drops all decoded code, so not when it starts.
+      if (!on || this.detached) this.M._td_jit_attach_all(on ? 1 : 0);
+      this.detached = !on;
+    }
+    this.M._td_jit_set_eager(eager);
+    if (on && thread) this.start();
+  }
+  start() {
+    if (this.worker) return;
+    this.worker = new Worker(path.join(__dirname, "translate.cjs"), { workerData: { tdJit: true, env: this.env, options: this.settings }, execArgv: [], env: {} });
+    this.worker.unref();
+    const receive = m => this.install(m);
+    this.worker.on("message", m => this.options.delay ? setTimeout(receive, this.options.delay, m) : receive(m));
+    // The guest does not need it: what is translated stays, and nothing is added.
+    this.worker.on("error", e => { this.error(e); this.failed = true; this.drop(); });
+  }
+  error(e) { if (this.stats.errors++ < 5) this.log(`jit: ${e?.stack ?? e}`); }
+  run() {
+    const result = this.M._td_run(), n = this.M._td_jit_take_samples();
+    if (n && this.on && !this.failed) this.choose(n);
+    if (this.stamp() > this.options.links) this.restart();
+    return result;
+  }
+  choose(n) {
+    const s = new Uint32Array(this.memory.buffer, this.samples, n * 2), hot = [];
+    if (this.counts.size > KEYS) this.counts.clear();
+    for (let i = 0; i < n; i++) {
+      const key = s[2 * i] + s[2 * i + 1] * 2 ** 32, c = (this.counts.get(key) ?? 0) + 1;
+      this.counts.set(key, c);
+      if (c < this.options.threshold || this.asked.has(key)) continue;
+      if (!this.regions.has(key)) hot.push(key);
+      else { this.counts.delete(key); if (this.changed(key)) { hot.push(key); this.stats.changed++; } }
+    }
+    for (let i = 0; i < hot.length; i += this.options.batch) this.request(hot.slice(i, i + this.options.batch), !this.options.thread);
+  }
+  // Is code decoded at this place that no region is for?
+  changed(key) {
+    const v = new DataView(this.memory.buffer), o = this.env.o, pAddr = key % 2 ** 32, mode = Math.floor(key / 2 ** 32);
+    const e = o.entries + (((pAddr % o.entryCount) ^ mode) >>> 0) * o.entrySize;
+    if (v.getUint32(e, true) !== pAddr || v.getUint32(e + 4, true)) return false;
+    return v.getUint32(v.getUint32(e + 16, true), true) < this.base; // its handler
+  }
+  request(keys, here) {
+    const { M } = this, requests = [];
+    let instructions = 0;
+    for (const key of keys) {
+      if (this.asked.has(key)) continue;
+      const pAddr = key % 2 ** 32, mode = Math.floor(key / 2 ** 32), p = M._td_jit_collect(pAddr, mode, this.options.maxInstructions) >>> 0;
+      if (!p) { this.reject(key); continue; }
+      const head = new Uint32Array(this.memory.buffer, p, 3);
+      instructions += head[2];
+      requests.push({ key, pAddr, mode, data: this.memory.buffer.slice(p, p + head[0]) }); this.asked.add(key);
+    }
+    if (!requests.length) return;
+    const size = 8 + 64 * instructions, block = M._malloc(size) >>> 0;
+    if (!block) { for (const r of requests) this.reject(r.key); return; }
+    new DataView(this.memory.buffer).setBigUint64(block, 1n, true);
+    const request = { id: ++this.id, requests, block, size };
+    this.waiting.set(request.id, block);
+    if (here) {
+      if (!this.translator) { setFlags(this.options); this.translator = new Translator(this.env, this.options); }
+      this.install(this.translator.translate(request));
+    } else this.worker.postMessage(request, requests.map(r => r.data));
+  }
+  reject(key) { this.stats.rejected++; this.counts.delete(key); this.asked.delete(key); }
+  // A free place in the table. Decoded code can name a freed one until the next flush.
+  place() {
+    const flushes = this.M._td_jit_flush_count() >>> 0;
+    if (!this.places.length && this.retired.length && flushes !== this.looked) {
+      this.looked = flushes;
+      this.retired = this.retired.filter(([place, at]) => at === flushes || !this.places.push(place));
+    }
+    return this.places.pop() ?? this.table.grow(1);
+  }
+  install(m) {
+    const { M, stats } = this, block = this.waiting.get(m.id);
+    if (!this.waiting.delete(m.id)) return; // dropped since
+    m.errors.forEach(e => this.error(e));
+    for (const key of m.rejected) this.reject(key);
+    let instance;
+    if (m.regions.length) try { instance = new WebAssembly.Instance(m.module, this.imports); }
+    catch (e) { this.error(e); for (const r of m.regions) this.reject(r.key); }
+    if (!instance) { M._free(block); return; }
+    M._td_jit_shrink(block, m.used); // to a smaller size: it stays in its place
+    const module = { size: m.size, block, epoch: this.epoch, regions: [] };
+    m.regions.forEach((r, n) => {
+      const p = M._malloc(r.bytes.length) >>> 0, f = p && M._malloc(r.fills.length || 1) >>> 0;
+      if (!f) { M._free(p); this.reject(r.key); return; }
+      const place = this.place(), heap = new Uint8Array(this.memory.buffer);
+      this.asked.delete(r.key); this.regions.set(r.key, (this.regions.get(r.key) ?? 0) + 1);
+      this.table.set(place, instance.exports["f" + n]);
+      heap.set(r.bytes, p); heap.set(r.fills, f);
+      M._td_jit_fill(f, r.copies); M._free(f);
+      if (!M._td_jit_add(r.pAddr, r.mode, r.mask, place, p)) stats.stale++;
+      module.regions.push([r.key, place]);
+      stats.regions++; stats.blocks += r.blocks; stats.guestInstructions += r.instructions; stats.stepped += r.stepped;
+    });
+    this.modules.add(module); this.total += m.size;
+    stats.modules++; stats.bytes += m.size; stats.generateMs += m.generateMs; stats.compileMs += m.compileMs;
+    this.limit();
+  }
+  // Which modules ran since the last look?
+  age() {
+    const v = new DataView(this.memory.buffer);
+    this.epoch++;
+    for (const m of this.modules) if (v.getUint32(m.block, true)) { m.epoch = this.epoch; v.setUint32(m.block, 0, true); }
+    this.aged = this.stats.bytes;
+  }
+  // Look after every eighth of the limit. Above it, free what ran longest ago.
+  limit() {
+    const limit = this.options.limit * MB;
+    if (this.stats.bytes - this.aged > limit / 8) this.age();
+    if (this.total <= limit) return;
+    this.age();
+    for (const m of [...this.modules].sort((a, b) => a.epoch - b.epoch)) {
+      if (this.total <= limit * 3 / 4) break;
+      this.free(m);
+    }
+  }
+  free(m) {
+    const { M } = this, flushes = M._td_jit_flush_count() >>> 0;
+    for (const [key, place] of m.regions) {
+      this.table.set(place, M._td_jit_pending); // decoded code and links can still go there
+      M._td_jit_remove(key % 2 ** 32, place);
+      this.retired.push([place, flushes]); this.counts.delete(key);
+      const left = this.regions.get(key) - 1; if (left) this.regions.set(key, left); else this.regions.delete(key);
+    }
+    M._free(m.block);
+    this.modules.delete(m); this.total -= m.size; this.stats.freed += m.regions.length;
+  }
+  // Forget what the helper thread still works on.
+  drop() {
+    for (const block of this.waiting.values()) this.M._free(block);
+    this.waiting.clear(); this.asked.clear();
+  }
+  stamp() { return new DataView(this.memory.buffer).getUint32(this.env.o.linkStamp, true); }
+  // The stamps that say if a link is still valid are nearly used up. Regions
+  // keep links, so all of them go before the stamps start at 0 again.
+  restart() {
+    this.drop();
+    for (const m of [...this.modules]) this.free(m);
+    this.M._td_jit_restart(); this.stats.restarts++;
+  }
+  // Translated code is not saved: a restored VM is faster without (it would
+  // have to compile all of it first), and does not need this driver at all.
+  capture() {
+    if (this.detached) this.M._td_jit_attach_all(1);
+    this.on = false; this.drop();
+    for (const m of [...this.modules]) this.free(m);
+    this.M._td_jit_set_eager(0); this.M._td_jit_clear();
+  }
+  report() {
+    const v = new DataView(this.memory.buffer), counts = {}, { counters, icount } = this.env.o;
+    if (counters) COUNTERS.forEach((n, i) => { counts[n] = Number(v.getBigUint64(counters + i * 8, true)); });
+    return { ...this.stats, kept: this.total, table: this.table.length - this.base, icount: Number(v.getBigUint64(icount, true)), waiting: this.waiting.size, ...counts };
+  }
+}
+exports.start = (M, options) => {
+  if (!M._td_jit_restart) throw new Error("This emulator was built without the JIT");
+  return new Driver(M, options);
+};

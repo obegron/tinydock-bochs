@@ -132,6 +132,9 @@ public:
       Bit64u(bx_pc_system.currCountdownPeriod - bx_pc_system.currCountdown);
   }
 
+#if TD_JIT
+  static Bit32u *countdownAddress(void) { return &bx_pc_system.currCountdown; }
+#endif
   static BX_CPP_INLINE Bit32u  getNumCpuTicksLeftNextEvent(void) {
     return bx_pc_system.currCountdown;
   }

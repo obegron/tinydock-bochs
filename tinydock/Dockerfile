@@ -20,9 +20,11 @@ ARG TRACE_LINKING=yes
 ARG ICACHE_ENTRIES=262144
 ARG ICACHE_POOL=2359296
 ARG TRACE_STATS=0
+# The translator to WebAssembly (tinydock/jit). It only runs when the launcher starts it.
+ARG JIT=1
 RUN CFLAGS="$OPT -DEMSCRIPTEN -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sTOTAL_MEMORY=134217728 -sNO_EXIT_RUNTIME=1 -sFORCE_FILESYSTEM=1 -D__GNU__" \
-    CXXFLAGS="$CFLAGS -DTD_ICACHE_ENTRIES=$ICACHE_ENTRIES -DTD_ICACHE_POOL=$ICACHE_POOL -DTD_TRACE_STATS=$TRACE_STATS" \
-    LDFLAGS="$OPT -lnodefs.js --js-library=/Bochs/tinydock/td_lib.js -sEXPORTED_RUNTIME_METHODS=FS,ccall,cwrap,HEAPU8,getWasmTableEntry -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_emscripten_stack_get_current,__emscripten_stack_restore" \
+    CXXFLAGS="$CFLAGS -DTD_ICACHE_ENTRIES=$ICACHE_ENTRIES -DTD_ICACHE_POOL=$ICACHE_POOL -DTD_TRACE_STATS=$TRACE_STATS -DTD_JIT=$JIT" \
+    LDFLAGS="$OPT -lnodefs.js --js-library=/Bochs/tinydock/td_lib.js -sALLOW_TABLE_GROWTH=1 -sEXPORTED_RUNTIME_METHODS=FS,ccall,cwrap,HEAPU8,getWasmTableEntry,wasmTable,wasmMemory -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_emscripten_stack_get_current,__emscripten_stack_restore" \
     emconfigure ./configure --host wasm32-unknown-emscripten --enable-x86-64 --with-nogui \
     --disable-large-ramfile --disable-show-ips --disable-stats --disable-logging \
     --enable-repeat-speedups --enable-fast-function-calls --enable-trace-linking="$TRACE_LINKING" --enable-handlers-chaining --enable-avx > /configure.log 2>&1 \
@@ -37,4 +39,5 @@ RUN emmake make -j$(nproc) bochs > /make.log 2>&1 \
 RUN mkdir /out && cp bochs /out/bochs.js && cp bochs.wasm /out/ && cp bios/BIOS-bochs-latest bios/VGABIOS-lgpl-latest /out/
 FROM scratch
 COPY --from=build /out/ /
+COPY tinydock/jit/ /jit/
 COPY --from=boot /tdboot.img /

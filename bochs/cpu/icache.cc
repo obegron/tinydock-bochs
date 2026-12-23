@@ -29,6 +29,7 @@
 #include "gui/siminterface.h"
 #include "param_names.h"
 #include "cpustats.h"
+#include "tdjit.h"
 
 #include "decoder/ia_opcodes.h"
 
@@ -189,6 +190,9 @@ bxICacheEntry_c* BX_CPU_C::serveICacheMiss(Bit32u eipBiased, bx_phy_address pAdd
 #endif
         entry->traceMask |= traceMask;
         pageWriteStampTable.markICacheMask(pAddr, entry->traceMask);
+#if TD_JIT
+        td_jit_decoded(entry, BX_CPU_THIS_PTR eipFetchPtr);
+#endif
         BX_CPU_THIS_PTR iCache.commit_trace(entry->tlen);
         return entry;
       }
@@ -210,6 +214,9 @@ bxICacheEntry_c* BX_CPU_C::serveICacheMiss(Bit32u eipBiased, bx_phy_address pAdd
   genDummyICacheEntry(i);
 #endif
 
+#if TD_JIT
+  td_jit_decoded(entry, BX_CPU_THIS_PTR eipFetchPtr);
+#endif
   BX_CPU_THIS_PTR iCache.commit_trace(entry->tlen);
 
   return entry;
