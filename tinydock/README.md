@@ -45,8 +45,11 @@ self-modifying code work as before. What is not translated runs in the
 interpreter's own handlers.
 
 - At most 48 MB of WebAssembly is kept. What ran longest ago is freed.
-- Nothing is translated while the guest gets less than 96% of a core, for
-  instance when many VMs start at the same time.
+- Nothing new is translated while the computer is full, for instance when many
+  VMs start at the same time: when the guest gets less than 96% of a core, or
+  when more CPUs are busy than there are real cores (3/4 of the CPUs if these
+  share no cores). Once it translates, it goes on until the guest gets less than
+  92%, or 25% more CPUs are busy. At most 4 modules wait for the helper thread.
 - After a change here, run tinydock's `tools/cpu-correctness.mjs DIST --jit`,
   also with `--jit='{"eager":2}'` (kernel code too),
   `--jit='{"eager":0,"threshold":1,"limit":1,"delay":20,"share":0}'` (late

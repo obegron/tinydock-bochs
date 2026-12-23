@@ -11,21 +11,49 @@
 const path = require("node:path");
 const { Worker } = require("node:worker_threads");
 const { environment, COUNTERS } = require("./jit.cjs");
+const fs = require("node:fs"), os = require("node:os");
 const { Translator, setFlags } = require("./translate.cjs");
 const MB = 1 << 20, KEYS = 200000;
 // limit: MB of WebAssembly to keep; the compiled code is about four times that.
-// nice: the priority of the helper thread (Linux). share: do not translate when
-// the guest gets less than this part of a core, or before it was measured settle
-// times, each after 50 ms of work.
+// nice: the priority of the helper thread (Linux). pending: modules that the
+// helper thread may have waiting. Translating starts when the guest gets this
+// share of a core, after settle measurements of 50 ms of work each, and when no
+// more CPUs are busy than there are real cores (idle: this many times that), or
+// than 3/4 of the CPUs if these share no cores. See measure().
 // For tests: thread: false translates between slices, eager translates code
 // when it is decoded (1: of programs, 2: all), delay lets results arrive this
 // many ms late, and links is the number of TLB flushes after which to start over.
-const DEFAULTS = { on: true, limit: 48, threshold: 3, budget: 1000000, batch: 8, maxInstructions: 400, nice: 10, share: 0.96, settle: 4,
+const DEFAULTS = { on: true, limit: 48, threshold: 3, budget: 1000000, batch: 8, maxInstructions: 400, nice: 10, share: 0.96, idle: 1, settle: 4, pending: 4,
   thread: true, eager: 0, delay: 0, links: 0xc0000000, log() {} };
 
 // CPU time of this thread in ms. Older versions of Node cannot tell: then the
 // guest counts as having a core for itself.
 const threadCpu = process.threadCpuUsage ? () => { const { user, system } = process.threadCpuUsage(); return (user + system) / 1000; } : () => performance.now();
+
+// How many CPUs of the computer were busy since the last look?
+class Cpus {
+  constructor() {
+    this.cores = this.count = os.cpus().length || 1;
+    try {
+      const dir = "/sys/devices/system/cpu", shared = n => fs.readFileSync(`${dir}/${n}/topology/thread_siblings_list`, "utf8");
+      this.cores = new Set(fs.readdirSync(dir).filter(n => /^cpu\d+$/.test(n) && fs.existsSync(`${dir}/${n}/topology`)).map(shared)).size || this.count;
+    } catch { if (process.arch === "x64") this.cores = Math.ceil(this.count / 2); } // usually two share a core
+    this.full = Math.min(this.cores, 0.75 * this.count);
+    this.last = this.times();
+  }
+  times() { // [idle, all]
+    try {
+      const t = /^cpu +(.*)/.exec(fs.readFileSync("/proc/stat", "utf8"))[1].split(" ").slice(0, 8).map(Number);
+      return [t[3] + t[4], t.reduce((a, b) => a + b)];
+    } catch {
+      return os.cpus().reduce(([idle, all], { times: t }) => [idle + t.idle, all + t.user + t.nice + t.sys + t.irq + t.idle], [0, 0]);
+    }
+  }
+  busy() {
+    const [idle, all] = this.last, now = this.last = this.times();
+    return now[1] > all ? this.count * (1 - (now[0] - idle) / (now[1] - all)) : 0;
+  }
+}
 
 class Driver {
   constructor(M, options) {
@@ -42,6 +70,7 @@ class Driver {
     this.modules = new Set(); this.total = 0; this.epoch = 0; this.aged = 0;
     this.waiting = new Map(); this.id = 0;  // requested modules and their memory
     this.busy = this.used = this.share = this.measured = 0; this.crowded = true; // see measure()
+    this.cpus = new Cpus(); this.checked = performance.now(); this.load = undefined;
     this.places = []; this.retired = [];    // free places in the table, and those that old decoded code can still name
     this.stats = { regions: 0, modules: 0, bytes: 0, generateMs: 0, compileMs: 0, guestInstructions: 0, blocks: 0, stepped: 0, rejected: 0, stale: 0, freed: 0, changed: 0, postponed: 0, restarts: 0, errors: 0 };
     M.tdJitTranslate = (pAddr, mode) => {
@@ -52,7 +81,7 @@ class Driver {
   }
   set(options) {
     Object.assign(this.options, options);
-    const { on, eager, thread } = this.options;
+    const { on, eager } = this.options;
     if (on !== this.on) {
       this.on = on;
       // Drops all decoded code, so not when it starts.
@@ -60,16 +89,17 @@ class Driver {
       this.detached = !on;
     }
     this.M._td_jit_set_eager(eager);
-    if (on && thread) this.start();
   }
-  start() {
-    if (this.worker) return;
+  // Starts with the first request: until then a VM has no need for it.
+  helper() {
+    if (this.worker) return this.worker;
     this.worker = new Worker(path.join(__dirname, "translate.cjs"), { workerData: { tdJit: true, env: this.env, options: this.settings }, execArgv: [], env: {} });
     this.worker.unref();
     const receive = m => this.install(m);
     this.worker.on("message", m => this.options.delay ? setTimeout(receive, this.options.delay, m) : receive(m));
     // The guest does not need it: what is translated stays, and nothing is added.
     this.worker.on("error", e => { this.error(e); this.failed = true; this.drop(); });
+    return this.worker;
   }
   error(e) { if (this.stats.errors++ < 5) this.log(`jit: ${e?.stack ?? e}`); }
   run() {
@@ -83,14 +113,22 @@ class Driver {
     if (this.stamp() > this.options.links) this.restart();
     return result;
   }
-  // Which part of a core does the guest get when it runs? Less than all of it
-  // means that others wait for the CPU too. Translating would only slow them
-  // down then, for instance when many VMs start at the same time. A new VM has
-  // to show first that it gets a core.
+  // Is there room for the helper threads? Translating while the computer is full
+  // slows the guests down, for instance when many VMs start at the same time.
+  // Two things tell: which part of a core the guest gets when it runs, and how
+  // many CPUs are busy, compared with the real cores: two busy CPUs that share a
+  // core slow each other down, though each guest seems to have one for itself.
+  // Both have a gap between stop and go, so that it does not switch all the time.
   measure() {
+    const { settle, share, idle } = this.options;
     this.share += (Math.min(1, this.used / this.busy) - this.share) / Math.min(++this.measured, 8);
     this.busy = this.used = 0;
-    this.crowded = this.measured < this.options.settle || this.share < this.options.share;
+    const now = performance.now();
+    if (now - this.checked > 200) { this.load = this.cpus.busy(); this.checked = now; }
+    if (!share) this.crowded = false; // for tests
+    else if (this.measured < settle || this.load === undefined) return;
+    else if (this.crowded) this.crowded = this.share < share || this.load > Math.max(1.5, idle * this.cpus.full);
+    else this.crowded = this.share < share - 0.04 || this.load > Math.max(2, 1.25 * idle * this.cpus.full);
   }
   choose(n) {
     const s = new Uint32Array(this.memory.buffer, this.samples, n * 2), hot = [];
@@ -102,7 +140,11 @@ class Driver {
       if (!this.regions.has(key)) hot.push(key);
       else { this.counts.delete(key); if (this.changed(key)) { hot.push(key); this.stats.changed++; } }
     }
-    for (let i = 0; i < hot.length; i += this.options.batch) this.request(hot.slice(i, i + this.options.batch), !this.options.thread);
+    for (let i = 0; i < hot.length; i += this.options.batch) {
+      // The rest comes again with later samples.
+      if (this.waiting.size >= this.options.pending) { this.stats.postponed += hot.length - i; break; }
+      this.request(hot.slice(i, i + this.options.batch), !this.options.thread);
+    }
   }
   // Is code decoded at this place that no region is for?
   changed(key) {
@@ -131,7 +173,7 @@ class Driver {
     if (here) {
       if (!this.translator) { setFlags(this.options); this.translator = new Translator(this.env, this.options); }
       this.install(this.translator.translate(request));
-    } else this.worker.postMessage(request, requests.map(r => r.data));
+    } else this.helper().postMessage(request, requests.map(r => r.data));
   }
   reject(key) { this.stats.rejected++; this.counts.delete(key); this.asked.delete(key); }
   // A free place in the table. Decoded code can name a freed one until the next flush.
