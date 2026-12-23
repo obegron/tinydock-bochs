@@ -14,11 +14,17 @@ const { environment, COUNTERS } = require("./jit.cjs");
 const { Translator, setFlags } = require("./translate.cjs");
 const MB = 1 << 20, KEYS = 200000;
 // limit: MB of WebAssembly to keep; the compiled code is about four times that.
+// nice: the priority of the helper thread (Linux). share: do not translate when
+// the guest gets less than this part of a core.
 // For tests: thread: false translates between slices, eager translates code
 // when it is decoded (1: of programs, 2: all), delay lets results arrive this
 // many ms late, and links is the number of TLB flushes after which to start over.
-const DEFAULTS = { on: true, limit: 48, threshold: 3, budget: 1000000, batch: 8, maxInstructions: 400,
+const DEFAULTS = { on: true, limit: 48, threshold: 3, budget: 1000000, batch: 8, maxInstructions: 400, nice: 10, share: 0.96,
   thread: true, eager: 0, delay: 0, links: 0xc0000000, log() {} };
+
+// CPU time of this thread in ms. Older versions of Node cannot tell: then the
+// guest counts as having a core for itself.
+const threadCpu = process.threadCpuUsage ? () => { const { user, system } = process.threadCpuUsage(); return (user + system) / 1000; } : () => performance.now();
 
 class Driver {
   constructor(M, options) {
@@ -34,8 +40,9 @@ class Driver {
     this.base = this.table.length;          // the first place in the table for regions
     this.modules = new Set(); this.total = 0; this.epoch = 0; this.aged = 0;
     this.waiting = new Map(); this.id = 0;  // requested modules and their memory
+    this.busy = this.used = this.share = 0; this.crowded = true; // see measure()
     this.places = []; this.retired = [];    // free places in the table, and those that old decoded code can still name
-    this.stats = { regions: 0, modules: 0, bytes: 0, generateMs: 0, compileMs: 0, guestInstructions: 0, blocks: 0, stepped: 0, rejected: 0, stale: 0, freed: 0, changed: 0, restarts: 0, errors: 0 };
+    this.stats = { regions: 0, modules: 0, bytes: 0, generateMs: 0, compileMs: 0, guestInstructions: 0, blocks: 0, stepped: 0, rejected: 0, stale: 0, freed: 0, changed: 0, postponed: 0, restarts: 0, errors: 0 };
     M.tdJitTranslate = (pAddr, mode) => {
       if (this.inside || !this.on) return;
       this.inside = true; this.request([pAddr + mode * 2 ** 32], true); this.inside = false;
@@ -65,10 +72,24 @@ class Driver {
   }
   error(e) { if (this.stats.errors++ < 5) this.log(`jit: ${e?.stack ?? e}`); }
   run() {
+    const begin = performance.now(), cpu = threadCpu();
     const result = this.M._td_run(), n = this.M._td_jit_take_samples();
-    if (n && this.on && !this.failed) this.choose(n);
+    this.busy += performance.now() - begin; this.used += threadCpu() - cpu;
+    if (this.busy > 50) this.measure();
+    if (n && this.on && !this.failed) {
+      if (this.crowded) this.stats.postponed += n; else this.choose(n);
+    }
     if (this.stamp() > this.options.links) this.restart();
     return result;
+  }
+  // Which part of a core does the guest get when it runs? Less than all of it
+  // means that others wait for the CPU too. Translating would only slow them
+  // down then, for instance when many VMs start at the same time. A new VM has
+  // to show first that it gets a core, which takes about a second.
+  measure() {
+    this.share += (Math.min(1, this.used / this.busy) - this.share) / 8;
+    this.busy = this.used = 0;
+    this.crowded = this.share < this.options.share;
   }
   choose(n) {
     const s = new Uint32Array(this.memory.buffer, this.samples, n * 2), hot = [];

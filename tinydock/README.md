@@ -28,6 +28,34 @@ docker build --no-cache -f tinydock/Dockerfile -o "$work/second" .
 diff -qr "$work/first" "$work/second"
 ```
 
+## JIT
+
+`jit/` in the build translates the guest code that runs most to WebAssembly.
+It does nothing until the launcher starts it (`tinydock --jit`):
+
+    const jit = require("./jit/driver.cjs").start(Module, { log });
+    jit.run()      // instead of Module._td_run()
+    jit.capture()  // before the memory is saved: takes everything out of it
+
+`driver.cjs` chooses code from samples of where the guest is, and a helper
+thread (`translate.cjs`, `jit.cjs`) turns it into WebAssembly functions of a
+region of one code page. `bochs/cpu/tdjit.cc` makes such a function the handler
+of the first instruction of a decoded trace, so links between traces and
+self-modifying code work as before. What is not translated runs in the
+interpreter's own handlers.
+
+- At most 48 MB of WebAssembly is kept. What ran longest ago is freed.
+- Nothing is translated while the guest gets less than 96% of a core, for
+  instance when many VMs start at the same time.
+- After a change here, run tinydock's `tools/cpu-correctness.mjs DIST --jit`,
+  also with `--jit='{"eager":2}'` (kernel code too),
+  `--jit='{"eager":0,"threshold":1,"limit":1,"delay":20,"share":0}'` (late
+  results, much freed) and `--jit='{"eager":1,"links":300}'`. Then use
+  containers on a bridge network: those checks missed a bug in it once.
+
+How it came about, with all measurements: branch `jit-study`,
+`tinydock/JIT-NOTES.md`.
+
 ## Preparing a snapshot
 
 After stopping the CPU between slices, the launcher can call

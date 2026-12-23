@@ -55,6 +55,9 @@ function setFlags({ budget }) {
 module.exports = { Translator, setFlags };
 
 if (!isMainThread && workerData?.tdJit) {
+  // Guests go first when many VMs keep the computer busy. Only Linux has a
+  // priority for one thread; elsewhere this would be for the whole process.
+  if (process.platform === "linux") try { require("node:os").setPriority(0, workerData.options.nice); } catch {}
   setFlags(workerData.options);
   const translator = new Translator(workerData.env, workerData.options);
   parentPort.on("message", request => parentPort.postMessage(translator.translate(request)));
