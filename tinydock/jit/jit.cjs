@@ -108,7 +108,8 @@ function classify(name) {
   if (name === "LEAVE_Op64") return { k: "leave" };
   if (name === "CDQE") return { k: "cdqe" };
   if (name === "XCHG_ERXEAX" || name === "XCHG_RRXRAX") return { k: "xchg", size: name[5] === "E" ? 4 : 8 };
-  if ((m = /^(XOR|SUB)_\w+_ZERO_IDIOM$/.exec(name))) return { k: "zero", writes: 1 };
+  // With 16 bits, the rest of the register stays.
+  if ((m = /^(?:XOR|SUB)_(?:E([wdq])G\1|G([wdq])E\2)_ZERO_IDIOM$/.exec(name))) return { k: "zero", size: SIZES[m[1] ?? m[2]], writes: 1 };
   if ((m = /^TEST_E([wdq])G\1_IDIOM$/.exec(name))) return { k: "alu", op: "TEST", size: SIZES[m[1]], form: "same", writes: 1 };
   if ((m = /^(ADD|SUB|AND|OR|XOR|CMP|TEST)_(\w+)$/.exec(name))) {
     const f = /^(?:E([bwdq])G\1|G([bwdq])E\2|E([bwdq])(?:Id|Iw|Ib|sIb)|(AL)Ib|(EAX)Id|(RAX)Id)$/.exec(m[2]);
@@ -624,7 +625,7 @@ class Jit {
       const { size, form } = i;
       switch (i.k) {
         case "nop": return;
-        case "zero": { const z = temp(I64); c.i64(0).tee(z).set(R(i.dst)); flags = { k: "logic", size: 8, r: z }; return; }
+        case "zero": { const z = temp(I64); c.i64(0).set(z); writeReg(i, i.dst, size, () => c.get(z)); flags = { k: "logic", size: 8, r: z }; return; }
         case "lea": address({ ...i, seg: 3 }); if (size === 4) trunc(4); c.set(R(i.dst)); return;
         case "cdqe": c.get(R(0)).op("i64ext32").set(R(0)); return;
         case "xchg": { const t = temp(I64); readReg(i, i.dst, size).set(t); readReg(i, i.src, size).set(R(i.dst)); c.get(t).set(R(i.src)); return; }
@@ -816,7 +817,8 @@ class Jit {
     const size = i.size ?? 8, mem = MEMORY_KINDS.has(i.k) && !i.reg && i.form !== "Iq";
     if (i.k === "lea" || mem) { read(i.base); if (i.index !== 4) read(i.index); }
     switch (i.k) {
-      case "zero": case "lea": write(i.dst); break;
+      case "zero": write(i.dst, size); break;
+      case "lea": write(i.dst); break;
       case "push": if (i.form !== "I") read(i.dst); read(4); write(4); break;
       case "pop": read(4); write(4); write(i.dst); break;
       case "leave": read(5); write(4); write(5); break;
