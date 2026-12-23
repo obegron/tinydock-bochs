@@ -15,11 +15,12 @@ const { Translator, setFlags } = require("./translate.cjs");
 const MB = 1 << 20, KEYS = 200000;
 // limit: MB of WebAssembly to keep; the compiled code is about four times that.
 // nice: the priority of the helper thread (Linux). share: do not translate when
-// the guest gets less than this part of a core.
+// the guest gets less than this part of a core, or before it was measured settle
+// times, each after 50 ms of work.
 // For tests: thread: false translates between slices, eager translates code
 // when it is decoded (1: of programs, 2: all), delay lets results arrive this
 // many ms late, and links is the number of TLB flushes after which to start over.
-const DEFAULTS = { on: true, limit: 48, threshold: 3, budget: 1000000, batch: 8, maxInstructions: 400, nice: 10, share: 0.96,
+const DEFAULTS = { on: true, limit: 48, threshold: 3, budget: 1000000, batch: 8, maxInstructions: 400, nice: 10, share: 0.96, settle: 4,
   thread: true, eager: 0, delay: 0, links: 0xc0000000, log() {} };
 
 // CPU time of this thread in ms. Older versions of Node cannot tell: then the
@@ -40,7 +41,7 @@ class Driver {
     this.base = this.table.length;          // the first place in the table for regions
     this.modules = new Set(); this.total = 0; this.epoch = 0; this.aged = 0;
     this.waiting = new Map(); this.id = 0;  // requested modules and their memory
-    this.busy = this.used = this.share = 0; this.crowded = true; // see measure()
+    this.busy = this.used = this.share = this.measured = 0; this.crowded = true; // see measure()
     this.places = []; this.retired = [];    // free places in the table, and those that old decoded code can still name
     this.stats = { regions: 0, modules: 0, bytes: 0, generateMs: 0, compileMs: 0, guestInstructions: 0, blocks: 0, stepped: 0, rejected: 0, stale: 0, freed: 0, changed: 0, postponed: 0, restarts: 0, errors: 0 };
     M.tdJitTranslate = (pAddr, mode) => {
@@ -85,11 +86,11 @@ class Driver {
   // Which part of a core does the guest get when it runs? Less than all of it
   // means that others wait for the CPU too. Translating would only slow them
   // down then, for instance when many VMs start at the same time. A new VM has
-  // to show first that it gets a core, which takes about a second.
+  // to show first that it gets a core.
   measure() {
-    this.share += (Math.min(1, this.used / this.busy) - this.share) / 8;
+    this.share += (Math.min(1, this.used / this.busy) - this.share) / Math.min(++this.measured, 8);
     this.busy = this.used = 0;
-    this.crowded = this.share < this.options.share;
+    this.crowded = this.measured < this.options.settle || this.share < this.options.share;
   }
   choose(n) {
     const s = new Uint32Array(this.memory.buffer, this.samples, n * 2), hot = [];
