@@ -44,6 +44,9 @@ of the first instruction of a decoded trace, so links between traces and
 self-modifying code work as before. What is not translated runs in the
 interpreter's own handlers.
 
+- Code is hot after 3 samples. Half of all samples are forgotten every 8 s.
+  Without that, an idle k3s cluster translated about 70 regions a second forever
+  and gained nothing: 97% of a core instead of 69%.
 - At most 48 MB of WebAssembly is kept. What ran longest ago is freed.
 - Nothing new is translated while the computer is full, for instance when many
   VMs start at the same time: when the guest gets less than 96% of a core, or

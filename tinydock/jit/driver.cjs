@@ -15,6 +15,8 @@ const fs = require("node:fs"), os = require("node:os");
 const { Translator, setFlags } = require("./translate.cjs");
 const MB = 1 << 20, KEYS = 200000;
 // limit: MB of WebAssembly to keep; the compiled code is about four times that.
+// threshold: samples that make code hot. Every fade ms, half of them are forgotten
+// (0: never), so that code which hardly runs does not get there in the end.
 // nice: the priority of the helper thread (Linux). pending: modules that the
 // helper thread may have waiting. Translating starts when the guest gets this
 // share of a core, after settle measurements of 50 ms of work each, and when no
@@ -24,7 +26,7 @@ const MB = 1 << 20, KEYS = 200000;
 // when it is decoded (1: of programs, 2: all), delay lets results arrive this
 // many ms late, and links is the number of TLB flushes after which to start over.
 const DEFAULTS = { on: true, limit: 48, threshold: 3, budget: 1000000, batch: 8, maxInstructions: 400, nice: 10, share: 0.96, idle: 1, settle: 4, pending: 4,
-  thread: true, eager: 0, delay: 0, links: 0xc0000000, log() {} };
+  thread: true, eager: 0, delay: 0, fade: 8000, links: 0xc0000000, log() {} };
 
 // CPU time of this thread in ms. Older versions of Node cannot tell: then the
 // guest counts as having a core for itself.
@@ -72,6 +74,7 @@ class Driver {
     this.busy = this.used = this.share = this.measured = 0; this.crowded = true; // see measure()
     this.cpus = new Cpus(); this.checked = performance.now(); this.load = undefined;
     this.places = []; this.retired = [];    // free places in the table, and those that old decoded code can still name
+    this.faded = performance.now();
     this.stats = { regions: 0, modules: 0, bytes: 0, generateMs: 0, compileMs: 0, guestInstructions: 0, blocks: 0, stepped: 0, rejected: 0, stale: 0, freed: 0, changed: 0, postponed: 0, restarts: 0, errors: 0 };
     M.tdJitTranslate = (pAddr, mode) => {
       if (this.inside || !this.on) return;
@@ -133,6 +136,7 @@ class Driver {
   choose(n) {
     const s = new Uint32Array(this.memory.buffer, this.samples, n * 2), hot = [];
     if (this.counts.size > KEYS) this.counts.clear();
+    if (this.options.fade && performance.now() - this.faded > this.options.fade) this.fade();
     for (let i = 0; i < n; i++) {
       const key = s[2 * i] + s[2 * i + 1] * 2 ** 32, c = (this.counts.get(key) ?? 0) + 1;
       this.counts.set(key, c);
@@ -145,6 +149,13 @@ class Driver {
       if (this.waiting.size >= this.options.pending) { this.stats.postponed += hot.length - i; break; }
       this.request(hot.slice(i, i + this.options.batch), !this.options.thread);
     }
+  }
+  // Half of the samples are forgotten from time to time. Otherwise a guest that
+  // is almost idle collects enough of them for all it ever does, and translates
+  // forever what hardly runs.
+  fade() {
+    this.faded = performance.now();
+    for (const [key, c] of this.counts) if (c > 1) this.counts.set(key, c >> 1); else this.counts.delete(key);
   }
   // Is code decoded at this place that no region is for?
   changed(key) {
