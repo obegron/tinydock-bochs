@@ -93,6 +93,7 @@ Bit32u td_jit_restart_links(void) { memset(jumps, 0, sizeof(jumps)); return 0; }
 static const unsigned SAMPLES = 16384;
 static struct { Bit32u pAddr, mode; } samples[SAMPLES];
 static Bit32u sampleCount;
+Bit8u td_jit_dispatches;
 void td_jit_sample(void)
 {
   bx_address biased = RIP + BX_CPU_THIS_PTR eipPageBias;
@@ -124,7 +125,7 @@ EMSCRIPTEN_KEEPALIVE void td_jit_dispatch(bxInstruction_c *i)
 {
   static Bit32u depth;
   if (BX_CPU_THIS_PTR async_event) return;
-  if (! (++depth & 1023)) { td_jit_sample(); return; }
+  if (! (++depth & 1023)) { TD_JIT_SAMPLE_NEXT(); return; }
   Bit32u delta = (Bit32u) (BX_CPU_THIS_PTR icount - BX_CPU_THIS_PTR icount_last_sync);
   if (delta >= bx_pc_system.getNumCpuTicksLeftNextEvent()) return;
   Bit32u stamp = BX_CPU_THIS_PTR iCache.traceLinkTimeStamp;

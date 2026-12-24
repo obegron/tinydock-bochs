@@ -22,6 +22,10 @@ extern Bit8u td_jit_pages[];  // physical pages that have a region, hashed
 extern Bit32u td_jit_first_function;
 void td_jit_decoded(bxICacheEntry_c *entry, const Bit8u *page);
 void td_jit_sample(void);
+extern Bit8u td_jit_dispatches;
+// A sample at the next dispatch of cpu_loop. After a jump to another page only
+// cpu_loop knows the physical address: a sample taken right there is lost.
+#define TD_JIT_SAMPLE_NEXT() (td_jit_dispatches = 0xff)
 #endif
 
 #endif
