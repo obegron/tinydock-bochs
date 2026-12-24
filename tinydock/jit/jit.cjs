@@ -126,9 +126,9 @@ function classify(name) {
   if ((m = /^(?:XOR|SUB)_(?:E([wdq])G\1|G([wdq])E\2)_ZERO_IDIOM$/.exec(name))) return { k: "zero", size: SIZES[m[1] ?? m[2]], writes: 1 };
   if ((m = /^TEST_E([wdq])G\1_IDIOM$/.exec(name))) return { k: "alu", op: "TEST", size: SIZES[m[1]], form: "same", writes: 1 };
   if ((m = /^(ADD|SUB|AND|OR|XOR|CMP|TEST)_(\w+)$/.exec(name))) {
-    const f = /^(?:E([bwdq])G\1|G([bwdq])E\2|E([bwdq])(?:Id|Iw|Ib|sIb)|(AL)Ib|(EAX)Id|(RAX)Id)$/.exec(m[2]);
+    const f = /^(?:E([bwdq])G\1|G([bwdq])E\2|E([bwdq])(?:Id|Iw|Ib|sIb)|(AL)Ib|(EAX)Id|(RAX)Id|(AX)Iw)$/.exec(m[2]);
     if (!f) return null;
-    const size = SIZES[f[1] ?? f[2] ?? f[3] ?? (f[4] ? "b" : f[5] ? "d" : "q")];
+    const size = SIZES[f[1] ?? f[2] ?? f[3] ?? (f[4] ? "b" : f[5] ? "d" : f[6] ? "q" : "w")];
     return { k: "alu", op: m[1], size, form: f[1] ? "EG" : f[2] ? "GE" : "I", writes: 1 };
   }
   if ((m = /^(INC|DEC|NEG|NOT)_E([dq])$/.exec(name))) return { k: "unary", op: m[1], size: SIZES[m[2]], writes: m[1] === "NOT" ? 0 : m[1] === "NEG" ? 1 : 2 };
@@ -137,7 +137,7 @@ function classify(name) {
   if (name === "MOV_RRXIq") return { k: "mov", size: 8, form: "Iq" };
   if ((m = /^MOV(ZX|SX|SXD)_G([dq])E([bwd])$/.exec(name))) return { k: "movx", signed: m[1] !== "ZX", to: SIZES[m[2]], size: SIZES[m[3]] };
   if ((m = /^LEA_G([dq])M$/.exec(name))) return { k: "lea", size: SIZES[m[1]] };
-  if ((m = /^(SHL|SHR|SAR)_E([dq])(Ib|I1|)$/.exec(name))) return { k: "shift", op: m[1], size: SIZES[m[2]], cl: !m[3], writes: 3 };
+  if ((m = /^(SHL|SHR|SAR)_E([bwdq])(Ib|I1|)$/.exec(name))) return !m[3] && "bw".includes(m[2]) ? null : { k: "shift", op: m[1], size: SIZES[m[2]], cl: !m[3], writes: 3 };
   if ((m = /^(ROL|ROR)_E([dq])(Ib|I1)$/.exec(name))) return { k: "rotate", left: m[1] === "ROL", size: SIZES[m[2]], reads: 1, writes: 2 };
   if ((m = /^RORX_G([dq])E\1Ib$/.exec(name))) return { k: "rorx", size: SIZES[m[1]] };
   if ((m = /^(SHL|SHR|SAR)X_G([dq])E\2B\2$/.exec(name))) return { k: "shiftx", op: m[1], size: SIZES[m[2]] };
@@ -148,9 +148,11 @@ function classify(name) {
   if ((m = /^(BSF|BSR|TZCNT|LZCNT|POPCNT)_G([dq])E\2$/.exec(name))) return { k: "count", op: m[1], size: SIZES[m[2]], writes: 1 };
   if ((m = /^CMOV(\w+)_G([dq])E\2$/.exec(name)) && CC[m[1]]) return { k: "cmov", cc: m[1], size: SIZES[m[2]], reads: 1 };
   if ((m = /^SET(\w+)_Eb$/.exec(name)) && CC[m[1]]) return { k: "set", cc: m[1], size: 1, reads: 1 };
+  if ((m = /^(CMPXCHG|XADD|XCHG)_E([bdq])G\2$/.exec(name)) && (m[1] === "XCHG" || m[2] !== "b")) // only with memory
+    return { k: m[1] === "XCHG" ? "swap" : m[1].toLowerCase(), size: SIZES[m[2]], writes: m[1] === "XCHG" ? 0 : 1 };
   if (name === "PUSH_Eq") return { k: "push" };
   if (name === "POP_Eq") return { k: "pop" };
-  if ((m = /^(ADC|SBB)_(?:E([dq])G\2|G([dq])E\3|E([dq])(?:Id|sIb))$/.exec(name))) // the others are rare
+  if ((m = /^(ADC|SBB)_(?:E([wdq])G\2|G([wdq])E\3|E([wdq])(?:Id|Iw|sIb))$/.exec(name))) // bytes are rare
     return { k: "alu", op: m[1], size: SIZES[m[2] ?? m[3] ?? m[4]], form: m[2] ? "EG" : m[3] ? "GE" : "I", reads: 1, writes: 1 };
   if ((m = /^AD([CO])X_G([dq])E\2$/.exec(name))) return { k: "adx", of: m[1] === "O", size: SIZES[m[2]], reads: 1, writes: 2 };
   const v = describe(name);
@@ -163,7 +165,7 @@ function classify(name) {
 // Handlers that touch neither registers nor flags of ours: nothing to reload.
 const LEAVES_STATE = /^(?:V(?:128|256)_)?V?(MOV(APS|UPS|DQA|DQU|APD|UPD|SS|SD|HPS|HPD|LPS|LPD)|ZEROUPPER|PREFETCH|PXOR|XORPS|XORPD|POR|PAND|PADD|PSUB|PCMP(EQ|GT)|PUNPCK|PSHUF|PSRL|PSLL|PSRA|PMAX|PMIN|SHUFP|UNPCK|PALIGN|ADDS|SUBS|MULS|DIVS|SQRT|ANDP|ORP|AESENC|AESDEC|CVTDQ|CVTTPS|INSERTPS|PCLMUL|PBLEND)/;
 
-const MEMORY_KINDS = new Set(["alu", "mov", "movx", "unary", "shift", "cmov", "set", "calli", "jmpi", "adx", "imul", "mul", "mulx", "rotate", "rorx", "shiftx", "andn", "movbe", "bit", "count", "vector"]);
+const MEMORY_KINDS = new Set(["alu", "mov", "movx", "unary", "shift", "cmov", "set", "calli", "jmpi", "adx", "imul", "mul", "mulx", "rotate", "rorx", "shiftx", "andn", "movbe", "bit", "count", "vector", "pushm", "cmpxchg", "xadd", "swap"]);
 
 // Addresses in the emulator, the names of opcodes, and what they do to the flow.
 function environment(M, { count = false } = {}) {
@@ -236,7 +238,9 @@ class Jit {
   // Is this form of the instruction translated here?
   canDo(i) {
     if (i.k === "other" || this.skip.has(i.k) || this.skip.has(i.k + (i.reg ? "R" : "M"))) return false;
-    if (i.lock && i.k !== "nop" && !(i.k === "alu" || i.k === "unary")) return false;
+    if (i.k === "push" && i.form !== "I" && !i.reg) i.k = "pushm";
+    if (["cmpxchg", "xadd", "swap"].includes(i.k)) { if (i.reg) return false; }
+    else if (i.lock && i.k !== "nop" && !(i.k === "alu" || i.k === "unary")) return false;
     if (i.rep && !(i.k === "nop" || ["adx", "vector", "count"].includes(i.k) || ["jmp", "jcc", "call", "calli", "jmpi", "ret"].includes(i.k))) return false;
     if (MEMORY_KINDS.has(i.k) && !i.reg && i.form !== "Iq" || i.k === "lea") {
       if (!i.as64 || i.base > 16 && i.base !== 19) return false;
@@ -254,8 +258,8 @@ class Jit {
       return true;
     }
     if (i.k === "rotate" || i.k === "rorx") { i.count = (i.name.endsWith("I1") ? 1 : i.ib) & (i.size * 8 - 1); return i.count !== 0; }
-    if (i.k === "shift" && !i.cl) { i.count = (i.name.endsWith("I1") ? 1 : i.ib) & (i.size * 8 - 1); if (!i.count) return false; }
-    if ((i.k === "push" && i.form !== "I" || i.k === "pop" || i.k === "xchg") && !i.reg) return false;
+    if (i.k === "shift" && !i.cl) { i.count = (i.name.endsWith("I1") ? 1 : i.ib) & (i.size === 8 ? 63 : 31); if (!i.count || i.count >= i.size * 8) return false; }
+    if ((i.k === "pop" || i.k === "xchg") && !i.reg) return false;
     return true;
   }
 
@@ -976,6 +980,29 @@ class Jit {
             c.get(R(4)).i64(8).op("i64sub").set(R(4));
           });
           return;
+        case "pushm": {
+          const v = loadValue(i, 8);
+          memory(stackSlot(i, -8), 8, true, () => { host().get(v).store(8); c.get(R(4)).i64(8).op("i64sub").set(R(4)); });
+          return;
+        }
+        case "cmpxchg": memory(i, size, true, () => { // it writes in any case
+          const a = temp(I64), m = temp(I64);
+          readReg(i, 0, size).set(a); host().load(size).set(m);
+          alu("CMP", size, a, m);
+          host(); readReg(i, i.src, size).get(m).get(a).get(m).op("i64eq").op("select").store(size);
+          c.get(R(0)).get(m).get(a).get(m).op("i64eq").op("select").set(R(0));
+        }); return;
+        case "xadd": memory(i, size, true, () => {
+          const m = temp(I64), b = temp(I64);
+          readReg(i, i.src, size).set(b); host().load(size).set(m);
+          const res = alu("ADD", size, m, b);
+          host().get(res).store(size); c.get(m).set(R(i.src));
+        }); return;
+        case "swap": memory(i, size, true, () => {
+          const m = temp(I64);
+          host().load(size).set(m); host(); readReg(i, i.src, size).store(size);
+          writeReg(i, i.src, size, () => c.get(m));
+        }); return;
         case "pop": {
           const v = loadValue(stackSlot(i, 0), 8);
           c.get(R(4)).i64(8).op("i64add").set(R(4)); c.get(v).set(R(i.dst)); return;
@@ -1105,6 +1132,10 @@ class Jit {
       case "zero": write(i.dst, size); break;
       case "lea": write(i.dst); break;
       case "push": if (i.form !== "I") read(i.dst); read(4); write(4); break;
+      case "pushm": read(4); write(4); break;
+      case "cmpxchg": read(0); write(0); read(i.src); break;
+      case "xadd": read(i.src); write(i.src); break;
+      case "swap": read(i.src, size); write(i.src, size); break;
       case "pop": read(4); write(4); write(i.dst); break;
       case "leave": read(5); write(4); write(5); break;
       case "cdqe": read(0); write(0); break;
