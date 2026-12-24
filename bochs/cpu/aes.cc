@@ -110,7 +110,7 @@ BX_CPP_INLINE void AES_InverseShiftRows(BxPackedXmmRegister &state)
   state.xmmubyte(0xF) = tmp.xmmubyte(0x3);
 }
 
-static const Bit8u sbox_transformation[256] = {
+static constexpr Bit8u sbox_transformation[256] = {
   0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5,
   0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
   0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0,
@@ -145,7 +145,7 @@ static const Bit8u sbox_transformation[256] = {
   0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16
 };
 
-static const Bit8u inverse_sbox_transformation[256] = {
+static constexpr Bit8u inverse_sbox_transformation[256] = {
   0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38,
   0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
   0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87,
@@ -210,12 +210,6 @@ BX_CPP_INLINE Bit32u AES_MixColumn(Bit32u x)
   return x2 ^ AES_Rotate(x ^ x2, 8) ^ AES_Rotate(x, 16) ^ AES_Rotate(x, 24);
 }
 
-static void AES_MixColumns(BxPackedXmmRegister &state)
-{
-  for(int j=0; j<4; j++)
-    state.xmm32u(j) = AES_MixColumn(state.xmm32u(j));
-}
-
 // The inverse matrix is the forward one times (5, 0, 4, 0).
 static void AES_InverseMixColumns(BxPackedXmmRegister &state)
 {
@@ -223,6 +217,45 @@ static void AES_InverseMixColumns(BxPackedXmmRegister &state)
     Bit32u x = state.xmm32u(j);
     x ^= AES_Double(AES_Double(x ^ AES_Rotate(x, 16)));
     state.xmm32u(j) = AES_MixColumn(x);
+  }
+}
+
+// One round (shift rows, substitute, mix columns) as table lookups: what each byte
+// of a column contributes to the mixed column, for the byte in row 0. The other
+// rows are the same, rotated.
+struct AES_RoundTable {
+  Bit32u column[256];
+
+  constexpr AES_RoundTable(const Bit8u *sbox, unsigned m0, unsigned m1, unsigned m2, unsigned m3) : column()
+  {
+    for(unsigned n=0; n<256; n++)
+      column[n] = multiply(sbox[n], m0) | multiply(sbox[n], m1) << 8 | multiply(sbox[n], m2) << 16 | multiply(sbox[n], m3) << 24;
+  }
+
+  static constexpr Bit32u multiply(Bit32u x, unsigned by)
+  {
+    Bit32u result = 0;
+    for(; by; by >>= 1) {
+      if (by & 1) result ^= x;
+      x = (x << 1) ^ (x & 0x80 ? 0x11b : 0);
+    }
+    return result;
+  }
+};
+
+static constexpr AES_RoundTable aes_encrypt(sbox_transformation, 2, 1, 1, 3);
+static constexpr AES_RoundTable aes_decrypt(inverse_sbox_transformation, 14, 9, 13, 11);
+
+// Column j takes its row r from column j + r when encrypting, j - r when decrypting.
+template <int direction>
+BX_CPP_INLINE void AES_Round(BxPackedXmmRegister &state, const Bit32u *table)
+{
+  const BxPackedXmmRegister in = state;
+  for(unsigned j=0; j<4; j++) {
+    state.xmm32u(j) = table[in.xmm32u(j) & 0xff] ^
+      AES_Rotate(table[(in.xmm32u((j + direction) & 3) >> 8) & 0xff], 24) ^
+      AES_Rotate(table[(in.xmm32u((j + 2) & 3) >> 16) & 0xff], 16) ^
+      AES_Rotate(table[in.xmm32u((j - direction) & 3) >> 24], 8);
   }
 }
 
@@ -259,9 +292,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::AESENC_VdqWdqR(bxInstruction_c *i)
 {
   BxPackedXmmRegister op1 = BX_READ_XMM_REG(i->dst()), op2 = BX_READ_XMM_REG(i->src());
 
-  AES_ShiftRows(op1);
-  AES_SubstituteBytes(op1);
-  AES_MixColumns(op1);
+  AES_Round<1>(op1, aes_encrypt.column);
 
   xmm_xorps(&op1, &op2);
 
@@ -277,9 +308,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::VAESENC_VdqHdqWdqR(bxInstruction_c *i)
   unsigned len = i->getVL();
 
   for (unsigned n=0; n < len; n++) {
-    AES_ShiftRows(op1.vmm128(n));
-    AES_SubstituteBytes(op1.vmm128(n));
-    AES_MixColumns(op1.vmm128(n));
+    AES_Round<1>(op1.vmm128(n), aes_encrypt.column);
 
     xmm_xorps(&op1.vmm128(n), &op2.vmm128(n));
   }
@@ -329,9 +358,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::AESDEC_VdqWdqR(bxInstruction_c *i)
 {
   BxPackedXmmRegister op1 = BX_READ_XMM_REG(i->dst()), op2 = BX_READ_XMM_REG(i->src());
 
-  AES_InverseShiftRows(op1);
-  AES_InverseSubstituteBytes(op1);
-  AES_InverseMixColumns(op1);
+  AES_Round<-1>(op1, aes_decrypt.column);
 
   xmm_xorps(&op1, &op2);
 
@@ -347,9 +374,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::VAESDEC_VdqHdqWdqR(bxInstruction_c *i)
   unsigned len = i->getVL();
 
   for (unsigned n=0; n < len; n++) {
-    AES_InverseShiftRows(op1.vmm128(n));
-    AES_InverseSubstituteBytes(op1.vmm128(n));
-    AES_InverseMixColumns(op1.vmm128(n));
+    AES_Round<-1>(op1.vmm128(n), aes_decrypt.column);
 
     xmm_xorps(&op1.vmm128(n), &op2.vmm128(n));
   }
