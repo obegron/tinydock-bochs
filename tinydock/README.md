@@ -68,6 +68,21 @@ interpreter's own handlers.
 - A new instruction needs a case in the random sequences of `cpucheck.c`. Plant a
   bug in its translation to see that they find it: several were missed before.
 
+Several VMs in one process can share translated code (`store.cjs`). The main
+thread keeps a store, and each VM gets a port to it:
+
+    const store = require("./jit/driver.cjs").store({ limit: 64 }); // MB
+    const port = store.port();  // for one VM, in the transferList of its worker
+    require("./jit/driver.cjs").start(Module, { log, port });       // there
+
+- This helps VMs that start one after the other from the same snapshot. VMs
+  that start together translate the same code before one can use the other's.
+- The generated code must name nothing of its own VM: its memory is the import
+  `b`, and `original()` in `jit.cjs` cleans the copied instructions.
+- A VM only runs a piece while the guest's code is equal to the bytes that the
+  piece was made from (`sameCode` in `tdjit.cc`). All else that the translator
+  reads must be in the `env` of the store: add it there (`driver.cjs`).
+
 How it came about, with all measurements: branch `jit-study`,
 `tinydock/JIT-NOTES.md`.
 
