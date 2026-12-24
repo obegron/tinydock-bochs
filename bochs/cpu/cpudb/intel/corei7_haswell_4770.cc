@@ -101,6 +101,9 @@ corei7_haswell_4770_t::corei7_haswell_4770_t(BX_CPU_C *cpu): bx_cpuid_t(cpu)
   // software then hashes with single emulated SHA instructions instead
   // of long emulated AVX2 sequences (Docker image imports, pulls).
   enable_cpu_extension(BX_ISA_SHA);
+  // Nor ADX. OpenSSL then multiplies large numbers (RSA) with MULX, ADCX and
+  // ADOX instead of AVX2 or long chains of ADC.
+  enable_cpu_extension(BX_ISA_ADX);
 }
 
 void corei7_haswell_4770_t::get_cpuid_leaf(Bit32u function, Bit32u subfunction, cpuid_function_t *leaf) const

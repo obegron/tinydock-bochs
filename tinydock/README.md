@@ -44,6 +44,9 @@ of the first instruction of a decoded trace, so links between traces and
 self-modifying code work as before. What is not translated runs in the
 interpreter's own handlers.
 
+- Code is hot after 3 samples. Half of all samples are forgotten every 8 s.
+  Without that, an idle k3s cluster translated about 70 regions a second forever
+  and gained nothing: 97% of a core instead of 69%.
 - At most 48 MB of WebAssembly is kept. What ran longest ago is freed.
 - Nothing new is translated while the computer is full, for instance when many
   VMs start at the same time: when the guest gets less than 96% of a core, or
@@ -133,11 +136,11 @@ stability across guests.
 
 ### Decoded instruction cache and diagnostics
 
-The Docker build uses 262,144 direct-mapped entries for decoded traces.
+The Docker build uses 1,048,576 direct-mapped entries for decoded traces.
 The old 65,536-entry index used only the low 16 bits of the physical
 address before applying the fetch mode mask. Code at addresses 64 KiB
-apart could evict the same slot. The larger index uses the low 18 bits.
-It adds 4.5 MiB per WASM CPU. Invalidation rules, chain depth limit and
+apart could evict the same slot. The larger index uses the low 20 bits.
+It adds 22.5 MiB per WASM CPU. Invalidation rules, chain depth limit and
 timer checks are unchanged.
 
 The pool behind the index holds 2,359,296 decoded instructions of 32 bytes.

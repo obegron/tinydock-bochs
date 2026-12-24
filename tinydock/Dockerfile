@@ -17,7 +17,7 @@ WORKDIR /Bochs/bochs
 ARG OPT="-Os -fwasm-exceptions -sSUPPORT_LONGJMP=wasm -mtail-call"
 # Linked dispatch requires -mtail-call and the musttail annotations in cpu.h.
 ARG TRACE_LINKING=yes
-ARG ICACHE_ENTRIES=262144
+ARG ICACHE_ENTRIES=1048576
 ARG ICACHE_POOL=2359296
 ARG TRACE_STATS=0
 # The translator to WebAssembly (tinydock/jit). It only runs when the launcher starts it.
