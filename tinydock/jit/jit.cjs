@@ -129,13 +129,18 @@ function classify(name) {
   if ((m = /^SET(\w+)_Eb$/.exec(name)) && CC[m[1]]) return { k: "set", cc: m[1], size: 1, reads: 1 };
   if (name === "PUSH_Eq") return { k: "push" };
   if (name === "POP_Eq") return { k: "pop" };
-  if ((m = /^IMUL_G([dq])E\1$/.exec(name))) return null;
+  if ((m = /^(ADC|SBB)_(?:E([dq])G\2|G([dq])E\3|E([dq])(?:Id|sIb))$/.exec(name))) // the others are rare
+    return { k: "alu", op: m[1], size: SIZES[m[2] ?? m[3] ?? m[4]], form: m[2] ? "EG" : m[3] ? "GE" : "I", reads: 1, writes: 1 };
+  if ((m = /^AD([CO])X_G([dq])E\2$/.exec(name))) return { k: "adx", of: m[1] === "O", size: SIZES[m[2]], reads: 1, writes: 2 };
+  if ((m = /^IMUL_G([dq])E\1(Id|sIb|)$/.exec(name))) return { k: "imul", size: SIZES[m[1]], three: !!m[2], writes: 1 };
+  if ((m = /^MUL_(RAXEq|EAXEd)$/.exec(name))) return { k: "mul", size: m[1] === "RAXEq" ? 8 : 4, writes: 1 };
+  if ((m = /^MULX_G([dq])B\1E\1$/.exec(name))) return { k: "mulx", size: SIZES[m[1]] };
   return null;
 }
 // Handlers that touch neither registers nor flags of ours: nothing to reload.
 const LEAVES_STATE = /^(?:V(?:128|256)_)?V?(MOV(APS|UPS|DQA|DQU|APD|UPD|SS|SD|HPS|HPD|LPS|LPD)|ZEROUPPER|PREFETCH|PXOR|XORPS|XORPD|POR|PAND|PADD|PSUB|PCMP(EQ|GT)|PUNPCK|PSHUF|PSRL|PSLL|PSRA|PMAX|PMIN|SHUFP|UNPCK|PALIGN|ADDS|SUBS|MULS|DIVS|SQRT|ANDP|ORP|AESENC|AESDEC|CVTDQ|CVTTPS|INSERTPS|PCLMUL|PBLEND)/;
 
-const MEMORY_KINDS = new Set(["alu", "mov", "movx", "unary", "shift", "cmov", "set", "calli", "jmpi"]);
+const MEMORY_KINDS = new Set(["alu", "mov", "movx", "unary", "shift", "cmov", "set", "calli", "jmpi", "adx", "imul", "mul", "mulx"]);
 
 // Addresses in the emulator, the names of opcodes, and what they do to the flow.
 function environment(M, { count = false } = {}) {
@@ -196,7 +201,7 @@ class Jit {
     const i = {
       at, offset, op, len, end: offset + len, groupEnd: offset + group, name: this.names[op], ...(kind ?? { k: "other" }),
       reg: !!(info & 16), as64: !!(info & 2), ext: !!(info & 32), lock: info >> 6 === 1, rep: info >> 6 >= 2,
-      dst: v.getUint8(at + 12), src: v.getUint8(at + 13), seg: v.getUint8(at + 16), base: v.getUint8(at + 17), index: v.getUint8(at + 18), scale: v.getUint8(at + 19),
+      dst: v.getUint8(at + 12), src: v.getUint8(at + 13), src2: v.getUint8(at + 14), seg: v.getUint8(at + 16), base: v.getUint8(at + 17), index: v.getUint8(at + 18), scale: v.getUint8(at + 19),
       id: v.getInt32(at + 24, true), ib: v.getUint8(at + 24), disp: v.getInt32(at + 28, true), iq: v.getBigUint64(at + 24, true),
     };
     if (!this.canDo(i)) { i.k = "other"; i.reads = i.writes = 0; }
@@ -207,7 +212,7 @@ class Jit {
   canDo(i) {
     if (i.k === "other" || this.skip.has(i.k) || this.skip.has(i.k + (i.reg ? "R" : "M"))) return false;
     if (i.lock && i.k !== "nop" && !(i.k === "alu" || i.k === "unary")) return false;
-    if (i.rep && !(i.k === "nop" || ["jmp", "jcc", "call", "calli", "jmpi", "ret"].includes(i.k))) return false;
+    if (i.rep && !(i.k === "nop" || i.k === "adx" || ["jmp", "jcc", "call", "calli", "jmpi", "ret"].includes(i.k))) return false;
     if (MEMORY_KINDS.has(i.k) && !i.reg && i.form !== "Iq" || i.k === "lea") {
       if (!i.as64 || i.base > 16 && i.base !== 19) return false;
       if (i.k !== "lea" && i.seg > 5 && i.seg !== 7) return false;
@@ -348,7 +353,9 @@ class Jit {
     const need = mask => { for (let n = 0; n < 16; n++) if (mask & ~have & 1 << n) c.i32(o.regs + n * 8).load(8).set(R(n)); have |= mask; };
     const pending = () => { if (live) { c.get(L.n); if (since) c.i32(since).op("i32add"); } else c.i32(since); return c; };
 
-    // flags: "mem", "local" in fr and fa, or lazy with locals a, b, r
+    // flags: "mem", "local" in fr and fa, or lazy with locals a, b, r.
+    // "split" has CF and OF in locals of their own, for ADCX and ADOX: r and
+    // rest are as fr and fa, but rest is without CF and OF.
     let flags = { k: "mem" };
     const getFlags = () => { if (flags.k === "mem") { c.i32(o.flagResult).load(8).set(L.fr); c.i32(o.flagAux).load(8).set(L.fa); flags = { k: "local", clean: true }; } };
     const aux = f => { // leaves i64
@@ -356,13 +363,14 @@ class Jit {
       if (f.k === "logic") return c.i64(0);
       if (f.k === "local") return c.get(L.fa);
       if (f.k === "shift") return c.get(f.aux);
+      if (f.k === "split") return c.get(f.rest).get(f.cf).i32(31).op("i32shl").get(f.cf).get(f.of).op("i32xor").i32(30).op("i32shl").op("i32or").op("extend_u").op("i64or");
       if (f.k === "inc") { // AF, and OF with the old CF
         c.get(f.r).i64(15).op("i64and").i64(f.dec ? 15 : 0).op("i64eq").op("extend_u").i64(3).op("i64shl");
         c.get(f.r).i64(f.size === 8 ? (f.dec ? 2n ** 63n - 1n : -(2n ** 63n)) : f.size === 4 ? (f.dec ? 0x7fffffff : -0x80000000) : 0).op("i64eq").get(f.cf).op("i32xor").op("extend_u").i64(30).op("i64shl").op("i64or");
         return c.get(f.cf).op("extend_u").i64(31).op("i64shl").op("i64or");
       }
       // carries
-      if (f.k === "add") c.get(f.a).get(f.b).op("i64and").get(f.a).get(f.b).op("i64or").get(f.r).i64(-1).op("i64xor").op("i64and").op("i64or");
+      if (f.k === "add" || f.k === "adc") c.get(f.a).get(f.b).op("i64and").get(f.a).get(f.b).op("i64or").get(f.r).i64(-1).op("i64xor").op("i64and").op("i64or");
       else c.get(f.a).i64(-1).op("i64xor").get(f.b).op("i64and").get(f.a).i64(-1).op("i64xor").get(f.b).op("i64xor").get(f.r).op("i64and").op("i64or");
       c.tee(L.t).i64(8).op("i64and").get(L.t);
       // the top two bits go to 31 and 30
@@ -373,6 +381,7 @@ class Jit {
       return c.op("i64or");
     };
     const result = f => c.get(f.k === "local" ? L.fr : f.r);
+    const deltas = f => f.k === "local" ? L.fa : f.k === "split" ? f.rest : undefined; // where the bits are that correct SF and PF
     const materialise = () => { getFlags(); if (flags.k === "local") return; aux(flags).set(L.fa); result(flags).set(L.fr); flags = { k: "local" }; };
     // leaves i32 0/1 (or non-zero)
     const condition = cc => {
@@ -382,13 +391,17 @@ class Jit {
       const cf = () => {
         if (sub) return f.size === 8 ? c.get(f.a).get(f.b).op("i64lt_u") : c.get(f.a).get(f.b).op("i64lt_u"); // zero-extended operands
         if (f.k === "logic") return c.i32(0);
-        if (f.k === "inc") return c.get(f.cf);
+        if (f.k === "inc" || f.k === "split") return c.get(f.cf);
+        if ((f.k === "adc" || f.k === "sbb") && f.size === 8) { // the other carry counts when the operands are such that it can
+          const [x, y] = f.k === "adc" ? [f.r, f.a] : [f.a, f.b];
+          return c.get(x).get(y).op("i64lt_u").get(x).get(y).op("i64eq").get(f.cin).op("i32and").op("i32or");
+        }
         if (f.k === "add" && f.size === 8) return c.get(f.r).get(f.a).op("i64lt_u");
         aux(f); return c.i64(31).op("i64shr_u").op("wrap").i32(1).op("i32and");
       };
       const sf = () => {
         result(f).i64(0).op("i64lt_s");
-        if (f.k === "local") c.get(L.fa).op("wrap").i32(1).op("i32and").op("i32xor");
+        if (deltas(f) !== undefined) c.get(deltas(f)).op("wrap").i32(1).op("i32and").op("i32xor");
         return c;
       };
       const zf = () => result(f).op("i64eqz");
@@ -405,9 +418,9 @@ class Jit {
         case "S": sf(); break;
         case "L": signedLess(); break;
         case "LE": signedLess(); zf(); c.op("i32or"); break;
-        case "O": aux(f); c.op("wrap").i32(0x40000000).op("i32add").i32(31).op("i32shr_u"); break;
+        case "O": if (f.k === "split") { c.get(f.of); break; } aux(f); c.op("wrap").i32(0x40000000).op("i32add").i32(31).op("i32shr_u"); break;
         case "P":
-          result(f); if (f.k === "local") c.get(L.fa).i64(8).op("i64shr_u").op("i64xor");
+          result(f); if (deltas(f) !== undefined) c.get(deltas(f)).i64(8).op("i64shr_u").op("i64xor");
           c.i64(255).op("i64and").op("i64popcnt").op("wrap").i32(1).op("i32and").op("i32eqz"); break;
         default: throw new Error("cc " + cc);
       }
@@ -503,6 +516,15 @@ class Jit {
     // compute op on locals a, b (zero-extended): sets res (zero-extended) and flags
     const alu = (op, size, a, b) => {
       const res = temp(I64);
+      if (op === "ADC" || op === "SBB") {
+        const cin = temp(I32); condition("B"); c.set(cin);
+        const plain = op === "ADC" ? "i64add" : "i64sub";
+        c.get(a).get(b).op(plain).get(cin).op("extend_u").op(plain); trunc(size); c.set(res);
+        const r2 = size === 8 ? res : temp(I64);
+        if (size !== 8) { signed(() => c.get(res), size); c.set(r2); }
+        flags = { k: op.toLowerCase(), size, a, b, r: r2, cin };
+        return res;
+      }
       c.get(a).get(b).op({ ADD: "i64add", SUB: "i64sub", CMP: "i64sub", AND: "i64and", TEST: "i64and", OR: "i64or", XOR: "i64xor" }[op]);
       if (op === "ADD" || op === "SUB" || op === "CMP") trunc(size);
       c.set(res);
@@ -558,6 +580,38 @@ class Jit {
       c.i64(30).op("i64shl").op("i64or").get(L.fa).get(some).op("select").set(L.fa);
       flags = { k: "local" };
       return res;
+    };
+
+    // ADCX and ADOX: a plus b plus one flag, which gets the carry. The others stay.
+    const adx = (i, a, b) => {
+      if (flags.k !== "split") {
+        const f = { k: "split", cf: temp(I32), of: temp(I32), rest: temp(I64), r: temp(I64) };
+        condition("B"); c.set(f.cf); condition("O"); c.set(f.of);
+        aux(flags).i64(~0xc0000000n).op("i64and").set(f.rest); result(flags).set(f.r);
+        flags = f;
+      }
+      const name = i.of ? "of" : "cf", cin = flags[name], carry = temp(I32), res = temp(I64);
+      c.get(a).get(b).op("i64add").get(cin).op("extend_u").op("i64add").set(res);
+      if (i.size === 8) c.get(res).get(a).op("i64lt_u").get(res).get(a).op("i64eq").get(cin).op("i32and").op("i32or").set(carry);
+      else { c.get(res).i64(32).op("i64shr_u").op("wrap").set(carry); c.get(res); trunc(4); c.set(res); }
+      flags = { ...flags, [name]: carry };
+      return res;
+    };
+    // The high half of a * b, unsigned. WebAssembly has the low half only.
+    const highHalf = (a, b) => {
+      const part = () => temp(I64), low = 0xffffffff, [al, ah, bl, bh, m, k] = [part(), part(), part(), part(), part(), part()];
+      c.get(a).i64(low).op("i64and").set(al).get(a).i64(32).op("i64shr_u").set(ah);
+      c.get(b).i64(low).op("i64and").set(bl).get(b).i64(32).op("i64shr_u").set(bh);
+      c.get(ah).get(bl).op("i64mul").get(al).get(bl).op("i64mul").i64(32).op("i64shr_u").op("i64add").set(m);
+      c.get(al).get(bh).op("i64mul").get(m).i64(low).op("i64and").op("i64add").set(k);
+      return c.get(ah).get(bh).op("i64mul").get(m).i64(32).op("i64shr_u").op("i64add").get(k).i64(32).op("i64shr_u").op("i64add");
+    };
+    // Flags of a product: as for logic, and CF and OF when wide (leaves i32) says that it does not fit.
+    const productFlags = (size, lo, wide) => {
+      const ax = temp(I64), r2 = size === 8 ? lo : temp(I64);
+      if (size !== 8) { signed(() => c.get(lo), size); c.set(r2); }
+      wide(); c.op("extend_u").i64(31).op("i64shl").set(ax);
+      flags = { k: "shift", size, r: r2, aux: ax };
     };
 
     // ---- one instruction
@@ -669,6 +723,40 @@ class Jit {
             host().get(res).store(size);
           });
           return;
+        }
+        case "adx": {
+          const a = temp(I64), b = i.reg ? temp(I64) : loadValue(i, size);
+          if (i.reg) readReg(i, i.src, size).set(b);
+          readReg(i, i.dst, size).set(a);
+          const res = adx(i, a, b);
+          c.get(res).set(R(i.dst)); return;
+        }
+        case "mul": case "mulx": {
+          const a = temp(I64), b = i.reg ? temp(I64) : loadValue(i, size), lo = temp(I64), hi = temp(I64), x = i.k === "mulx";
+          if (i.reg) readReg(i, x ? i.src2 : i.src, size).set(b);
+          readReg(i, x ? 2 : 0, size).set(a);
+          c.get(a).get(b).op("i64mul").set(lo);
+          if (size === 8) highHalf(a, b).set(hi);
+          else { c.get(lo).i64(32).op("i64shr_u").set(hi); c.get(lo); trunc(4); c.set(lo); }
+          c.get(lo).set(R(x ? i.src : 0)).get(hi).set(R(x ? i.dst : 2)); // the high half stays when both go to one register
+          if (!x) productFlags(size, lo, () => c.get(hi).i64(0).op("i64ne"));
+          return;
+        }
+        case "imul": {
+          const a = temp(I64), b = temp(I64), lo = temp(I64), v = i.reg ? undefined : loadValue(i, size);
+          signed(() => v !== undefined ? c.get(v) : readReg(i, i.src, size), size); c.set(a);
+          if (i.three) c.i64(i.id); else signed(() => readReg(i, i.dst, size), size);
+          c.set(b);
+          c.get(a).get(b).op("i64mul").set(lo);
+          if (size === 4) {
+            const wide = temp(I32); c.get(lo).get(lo).op("i64ext32").op("i64ne").set(wide).get(lo); trunc(4); c.set(lo);
+            productFlags(4, lo, () => c.get(wide));
+          } else productFlags(8, lo, () => { // the signed high half is not the sign of the low half
+            highHalf(a, b);
+            c.get(a).i64(63).op("i64shr_s").get(b).op("i64and").op("i64sub").get(b).i64(63).op("i64shr_s").get(a).op("i64and").op("i64sub");
+            c.get(lo).i64(63).op("i64shr_s").op("i64ne");
+          });
+          c.get(lo).set(R(i.dst)); return;
         }
         case "unary": case "shift": {
           const f = i.k === "unary" ? unary : i.cl ? shiftCl : shift;
@@ -839,6 +927,10 @@ class Jit {
         if (i.form !== "I" && i.form !== "same" && (i.reg || i.form === "EG")) read(i.src, size);
         break;
       }
+      case "adx": read(i.dst); if (i.reg) read(i.src); write(i.dst); break;
+      case "mul": read(0); if (i.reg) read(i.src); write(0); write(2); break;
+      case "mulx": read(2); if (i.reg) read(i.src2); write(i.src); write(i.dst); break;
+      case "imul": if (!i.three) read(i.dst); if (i.reg) read(i.src); write(i.dst); break;
       case "cmov": read(i.dst); write(i.dst); if (i.reg) read(i.src, size); break;
       case "unary": case "shift": if (i.reg) { read(i.dst, size); write(i.dst, size); } if (i.cl) read(1); break;
       case "set": if (i.reg) write(i.dst, 1); break;
