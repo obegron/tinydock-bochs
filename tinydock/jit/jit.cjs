@@ -39,7 +39,9 @@ class Code {
   tee(l) { this.b.push(0x22); uleb(this.b, l); return this; }
   i32(n) { this.b.push(0x41); sleb(this.b, n | 0); return this; }
   i64(n) { this.b.push(0x42); sleb(this.b, BigInt.asIntN(64, BigInt(n))); return this; }
-  own(at) { this.b.push(0x23, 0); return this.i32(at).op("i32add"); } // a place in the memory of the module, see the import "b"
+  // A place in the memory of the module: a constant, or for a module that VMs
+  // share the import "b" and an addition. That makes everything 2 to 4% slower.
+  own(at) { if (this.memory) return this.i32(this.memory + at); this.b.push(0x23, 0); return this.i32(at).op("i32add"); }
   load(size, offset = 0) { this.b.push(LOAD[size], ALIGN[size]); uleb(this.b, offset); return this; }
   store(size, offset = 0) { this.b.push(STORE[size], ALIGN[size]); uleb(this.b, offset); return this; }
   load32(offset = 0) { this.b.push(0x28, 2); uleb(this.b, offset); return this; }
@@ -190,14 +192,14 @@ const COUNTERS = ["entries", "instructions", "steps", "slowReads", "exitLink", "
 
 class Jit {
   // env: o (addresses in the emulator, see environment()) and names of opcodes.
-  // Each module has memory of its own: a mark that it was used, then copies. Its
-  // address is an import, so that other VMs can use the module. next: the first
-  // free place in it.
+  // Each module has memory of its own: a mark that it was used, then copies. block: its
+  // address, or 0 if other VMs can get the module: then it is an import. next:
+  // the first free place in it.
   constructor(env, { maxInstructions = 400, skip = [] } = {}) {
     this.skip = new Set(skip);
     this.o = env.o; this.names = env.names; this.counters = env.o.counters;
     this.max = maxInstructions; this.kinds = [];
-    this.next = 0; this.end = 0;
+    this.block = 0; this.next = 0; this.end = 0;
     this.stepped = 0;
   }
   // The region that td_jit_collect() copied.
@@ -397,7 +399,7 @@ class Jit {
     const r = this.discover(pAddr, mode);
     if (!r) return null;
     this.analyse(r); this.flagsDead(r); this.placeRegisters(r);
-    const c = new Code(1), o = this.o;
+    const c = new Code(1), o = this.o; c.memory = this.block;
     const L = { base: c.local(I64), n: c.local(I32), limit: c.local(I32), access: c.local(I32), fr: c.local(I64), fa: c.local(I64), ea: c.local(I64), t: c.local(I64), e: c.local(I32) };
     const reg = Array(16).fill(-1);
     const R = n => { if (!(n >= 0 && n < 16)) throw new Error("register " + n); if (reg[n] < 0) reg[n] = c.local(I64); return reg[n]; };

@@ -77,8 +77,10 @@ thread keeps a store, and each VM gets a port to it:
 
 - This helps VMs that start one after the other from the same snapshot. VMs
   that start together translate the same code before one can use the other's.
+- Give no port to a VM that is alone or stays up for long: code that can be
+  shared is 2 to 4% slower, since it looks up the address of its memory.
 - The generated code must name nothing of its own VM: its memory is the import
-  `b`, and `original()` in `jit.cjs` cleans the copied instructions.
+  `b` (without a port a constant), and `original()` in `jit.cjs` cleans the copied instructions.
 - A VM only runs a piece while the guest's code is equal to the bytes that the
   piece was made from (`sameCode` in `tdjit.cc`). All else that the translator
   reads must be in the `env` of the store: add it there (`driver.cjs`).

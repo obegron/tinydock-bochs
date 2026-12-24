@@ -6,12 +6,12 @@ const { Jit, buildModule } = require("./jit.cjs");
 
 class Translator {
   constructor(env, options) { this.jit = new Jit(env, options); this.options = options; }
-  // One module. requests: { key, pAddr, mode, data }. size: of its memory in the
-  // emulator, for the used mark (8 bytes) and copies of instructions.
-  translate({ id, requests, size }) {
+  // One module. requests: { key, pAddr, mode, data }. block and size: its memory in
+  // the emulator, for the used mark (8 bytes) and copies of instructions.
+  translate({ id, requests, block, size }) {
     const jit = this.jit, made = [], out = { id, regions: [], rejected: [], errors: [], used: 0 };
     let t = performance.now();
-    jit.next = 8; jit.end = size;
+    jit.block = this.options.shared ? 0 : block; jit.next = 8; jit.end = size;
     for (const { key, pAddr, mode, data } of requests) {
       let r; const next = jit.next; jit.stepped = 0;
       try { jit.load(data); r = jit.generate(pAddr, mode); } catch (e) { out.errors.push(e.stack); }
