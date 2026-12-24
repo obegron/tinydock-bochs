@@ -133,11 +133,11 @@ stability across guests.
 
 ### Decoded instruction cache and diagnostics
 
-The Docker build uses 262,144 direct-mapped entries for decoded traces.
+The Docker build uses 1,048,576 direct-mapped entries for decoded traces.
 The old 65,536-entry index used only the low 16 bits of the physical
 address before applying the fetch mode mask. Code at addresses 64 KiB
-apart could evict the same slot. The larger index uses the low 18 bits.
-It adds 4.5 MiB per WASM CPU. Invalidation rules, chain depth limit and
+apart could evict the same slot. The larger index uses the low 20 bits.
+It adds 22.5 MiB per WASM CPU. Invalidation rules, chain depth limit and
 timer checks are unchanged.
 
 The pool behind the index holds 2,359,296 decoded instructions of 32 bytes.
