@@ -609,9 +609,36 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::RDPMC(bxInstruction_c *i)
 
 #if BX_CPU_LEVEL >= 5
 
+#if defined(__EMSCRIPTEN__)
+// The host's clock in ns, so the TSC runs at 1 GHz: Linux can use it as its
+// clock, which it needs for timers finer than its tick of 10 ms. It resumes
+// where a snapshot was captured (Module.tdNow), and no two reads are equal.
+// Asking the host takes up to 1.4 us, so that happens only every 20000
+// instructions, about 0.1 ms, and at the first time in a slice. In between, the
+// TSC goes on at 7/8 of the speed measured last, rather too slow than too fast.
+extern "C" double td_now(void); // tinydock/td_lib.js
+Bit32u td_slice; // the number of td_run()
+static Bit64u tsc_ticks(void)
+{
+  static Bit64u last, asked, askedTicks;
+  static Bit32u askedSlice = 0xffffffff, speed = 1024; // ns in 1024 instructions
+  Bit64u ticks = bx_pc_system.time_ticks(), done = ticks - askedTicks, now;
+  if (askedSlice != td_slice || done >= 20000) {
+    now = (Bit64u) (td_now() * 1e6);
+    if (askedSlice == td_slice && done < 1000000)
+      speed = (Bit32u) BX_MIN((now - asked) * 896 / done, 20 * 1024);
+    asked = now; askedTicks = ticks; askedSlice = td_slice;
+  }
+  else now = asked + (done * speed >> 10);
+  return last = now > last ? now : last + 1;
+}
+#else
+#define tsc_ticks() bx_pc_system.time_ticks()
+#endif
+
 Bit64u BX_CPU_C::get_TSC(void)
 {
-  Bit64u tsc = bx_pc_system.time_ticks() + BX_CPU_THIS_PTR tsc_adjust;
+  Bit64u tsc = tsc_ticks() + BX_CPU_THIS_PTR tsc_adjust;
   return tsc;
 }
 
@@ -636,10 +663,7 @@ void BX_CPU_C::set_TSC(Bit64u newval)
 {
   // compute the correct setting of tsc_adjust so that a get_TSC()
   // will return newval
-  BX_CPU_THIS_PTR tsc_adjust = newval - bx_pc_system.time_ticks();
-
-  // verify
-  BX_ASSERT(get_TSC() == newval);
+  BX_CPU_THIS_PTR tsc_adjust = newval - tsc_ticks();
 }
 #endif
 
