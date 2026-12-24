@@ -58,7 +58,9 @@ static void attach(TdRegion *r, bxICacheEntry_c *entry)
 
 // For tests: translate every trace when it is decoded. 1: user code, 2: all.
 static int td_jit_eager = 0;
-EM_JS(void, td_jit_translate, (Bit32u pAddr, Bit32u mode), { Module.tdJitTranslate(pAddr >>> 0, mode); });
+// A place in the code: an address below 1 TB in 40 bits, then the mode.
+#define TD_JIT_HIGH(pAddr) ((Bit32u) ((pAddr) >> 32) | BX_CPU_THIS_PTR fetchModeMask << 8)
+EM_JS(void, td_jit_translate, (Bit32u low, Bit32u high), { Module.tdJitTranslate(low >>> 0, high >>> 0); });
 extern "C" EMSCRIPTEN_KEEPALIVE void td_jit_set_eager(int level) { td_jit_eager = level; }
 
 static void decoded(bxICacheEntry_c *entry, const Bit8u *page);
@@ -68,7 +70,7 @@ void td_jit_decoded(bxICacheEntry_c *entry, const Bit8u *page)
   if (TD_JIT_PAGE(entry->pAddr)) decoded(entry, page);
   if (td_jit_eager && td_jit_enabled && (Bit32u) entry->i->execute1 < td_jit_first_function &&
       BX_CPU_THIS_PTR long64_mode() && (td_jit_eager == 2 || CPL == 3) && ! BX_CPU_THIS_PTR async_event)
-    td_jit_translate((Bit32u) entry->pAddr, BX_CPU_THIS_PTR fetchModeMask);
+    td_jit_translate((Bit32u) entry->pAddr, TD_JIT_HIGH(entry->pAddr));
 }
 
 static void decoded(bxICacheEntry_c *entry, const Bit8u *page)
@@ -92,7 +94,7 @@ Bit32u td_jit_restart_links(void) { memset(jumps, 0, sizeof(jumps)); return 0; }
 // Every 1000 links and every 256 dispatches of cpu_loop: where the guest is.
 // The host reads these between slices.
 static const unsigned SAMPLES = 16384;
-static struct { Bit32u pAddr, mode; } samples[SAMPLES];
+static struct { Bit32u low, high; } samples[SAMPLES];
 static Bit32u sampleCount;
 Bit8u td_jit_dispatches;
 void td_jit_sample(void)
@@ -100,9 +102,9 @@ void td_jit_sample(void)
   bx_address biased = RIP + BX_CPU_THIS_PTR eipPageBias;
   if (sampleCount >= SAMPLES || biased >= BX_CPU_THIS_PTR eipPageWindowSize || ! BX_CPU_THIS_PTR long64_mode()) return;
   bx_phy_address pAddr = BX_CPU_THIS_PTR pAddrFetchPage + biased;
-  if (pAddr >> 32) return;
-  samples[sampleCount].pAddr = (Bit32u) pAddr;
-  samples[sampleCount++].mode = BX_CPU_THIS_PTR fetchModeMask;
+  if (pAddr >> 40) return;
+  samples[sampleCount].low = (Bit32u) pAddr;
+  samples[sampleCount++].high = TD_JIT_HIGH(pAddr);
 }
 
 extern "C" {
@@ -281,7 +283,7 @@ EMSCRIPTEN_KEEPALIVE void td_jit_attach_all(int on)
   // Everything is decoded again: with regions, or with the usual handlers.
   flushICaches();
 }
-EMSCRIPTEN_KEEPALIVE Bit32u *td_jit_samples(void) { return &samples[0].pAddr; }
+EMSCRIPTEN_KEEPALIVE Bit32u *td_jit_samples(void) { return &samples[0].low; }
 EMSCRIPTEN_KEEPALIVE Bit32u td_jit_take_samples(void) { Bit32u n = sampleCount; sampleCount = 0; return n; }
 EMSCRIPTEN_KEEPALIVE const char *td_jit_opcode(int op)
 {

@@ -14,6 +14,9 @@ const { environment, COUNTERS } = require("./jit.cjs");
 const fs = require("node:fs"), os = require("node:os");
 const { Translator, setFlags } = require("./translate.cjs");
 const MB = 1 << 20, KEYS = 200000;
+// A place in the code as one number: the physical address, and above it the mode
+// (see TD_JIT_HIGH in tdjit.cc). Memory above 3 GB is above 4 GB for the guest.
+const SPACE = 2 ** 40, addressOf = key => key % SPACE, modeOf = key => Math.floor(key / SPACE);
 // limit: MB of WebAssembly to keep; the compiled code is about four times that.
 // threshold: samples that make code hot. Every fade ms, half of them are forgotten
 // (0: never), so that code which hardly runs does not get there in the end.
@@ -76,9 +79,9 @@ class Driver {
     this.places = []; this.retired = [];    // free places in the table, and those that old decoded code can still name
     this.faded = performance.now();
     this.stats = { regions: 0, modules: 0, bytes: 0, generateMs: 0, compileMs: 0, guestInstructions: 0, blocks: 0, stepped: 0, rejected: 0, stale: 0, freed: 0, changed: 0, postponed: 0, restarts: 0, errors: 0 };
-    M.tdJitTranslate = (pAddr, mode) => {
+    M.tdJitTranslate = (low, high) => {
       if (this.inside || !this.on) return;
-      this.inside = true; this.request([pAddr + mode * 2 ** 32], true); this.inside = false;
+      this.inside = true; this.request([low + high * 2 ** 32], true); this.inside = false;
     };
     this.set(rest);
   }
@@ -159,9 +162,9 @@ class Driver {
   }
   // Is code decoded at this place that no region is for?
   changed(key) {
-    const v = new DataView(this.memory.buffer), o = this.env.o, pAddr = key % 2 ** 32, mode = Math.floor(key / 2 ** 32);
+    const v = new DataView(this.memory.buffer), o = this.env.o, pAddr = addressOf(key), mode = modeOf(key);
     const e = o.entries + (((pAddr % o.entryCount) ^ mode) >>> 0) * o.entrySize;
-    if (v.getUint32(e, true) !== pAddr || v.getUint32(e + 4, true)) return false;
+    if (Number(v.getBigUint64(e, true)) !== pAddr) return false;
     return v.getUint32(v.getUint32(e + 16, true), true) < this.base; // its handler
   }
   request(keys, here) {
@@ -169,7 +172,7 @@ class Driver {
     let instructions = 0;
     for (const key of keys) {
       if (this.asked.has(key)) continue;
-      const pAddr = key % 2 ** 32, mode = Math.floor(key / 2 ** 32), p = M._td_jit_collect(pAddr, mode, this.options.maxInstructions) >>> 0;
+      const pAddr = addressOf(key), mode = modeOf(key), p = M._td_jit_collect(pAddr, mode, this.options.maxInstructions) >>> 0;
       if (!p) { this.reject(key); continue; }
       const head = new Uint32Array(this.memory.buffer, p, 3);
       instructions += head[2];
@@ -245,7 +248,7 @@ class Driver {
     const { M } = this, flushes = M._td_jit_flush_count() >>> 0;
     for (const [key, place] of m.regions) {
       this.table.set(place, M._td_jit_pending); // decoded code and links can still go there
-      M._td_jit_remove(key % 2 ** 32, place);
+      M._td_jit_remove(addressOf(key), place);
       this.retired.push([place, flushes]); this.counts.delete(key);
       const left = this.regions.get(key) - 1; if (left) this.regions.set(key, left); else this.regions.delete(key);
     }
