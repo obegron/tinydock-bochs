@@ -146,7 +146,7 @@ int BX_CPU_C::cpu_loop(void)
     for(;;) {
       TD_COUNT(Dispatch);
 #if TD_JIT
-      { static Bit8u dispatches; if (++dispatches == 0) td_jit_sample(); }
+      if (++td_jit_dispatches == 0) td_jit_sample();
 #endif
       // want to allow changing of the instruction inside instrumentation callback
       BX_INSTR_BEFORE_EXECUTION(BX_CPU_ID, i);
@@ -323,7 +323,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::linkTrace(bxInstruction_c *i)
   if (BX_CPU_THIS_PTR async_event || ++linkDepth > BX_HANDLERS_CHAINING_MAX_DEPTH) {
     TD_COUNT(BX_CPU_THIS_PTR async_event ? LinkEvent : LinkDepth);
 #if TD_JIT
-    if (! BX_CPU_THIS_PTR async_event) td_jit_sample();
+    if (! BX_CPU_THIS_PTR async_event) TD_JIT_SAMPLE_NEXT();
 #endif
     linkDepth = 0;
     return;

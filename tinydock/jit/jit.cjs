@@ -10,7 +10,7 @@ const { describe, V } = require("./vector.cjs");
 const LAYOUT = ["regs", "rip", "prevRip", "icount", "lastSync", "asyncEvent", "flagResult", "flagAux", "tlb",
   "alignMask", "userPl", "entries", "pool", "mode", "fsBase", "gsBase", "countdown", "stamps",
   "tlbSize", "tlbCount", "tlbPpf", "tlbHost", "tlbAccess", "instrSize", "entrySize", "entryCount",
-  "inserted", "countdownSize", "poolCount", "pageBias", "pageAddr", "xmm", "linkStamp"];
+  "inserted", "countdownSize", "poolCount", "pageBias", "pageAddr", "xmm", "linkStamp", "jumps", "jumpCount", "crc"];
 
 // ---- WebAssembly encoding
 const I32 = 0x7f, I64 = 0x7e, V128 = 0x7b, VOID = 0x40;
@@ -42,6 +42,7 @@ class Code {
   load(size, offset = 0) { this.b.push(LOAD[size], ALIGN[size]); uleb(this.b, offset); return this; }
   store(size, offset = 0) { this.b.push(STORE[size], ALIGN[size]); uleb(this.b, offset); return this; }
   load32(offset = 0) { this.b.push(0x28, 2); uleb(this.b, offset); return this; }
+  load8(offset = 0) { this.b.push(0x2d, 0); uleb(this.b, offset); return this; }
   store32(offset = 0) { this.b.push(0x36, 2); uleb(this.b, offset); return this; }
   // vectors: op from V, and what follows it
   v(op) { this.b.push(0xfd); uleb(this.b, op); return this; }
@@ -83,10 +84,10 @@ const section = (id, body) => { const n = []; uleb(n, body.length); return [id, 
 const text = s => [s.length, ...Buffer.from(s)];
 const vector = items => { const n = []; uleb(n, items.length); return n.concat(...items); };
 
-// Function indices: imports link, read and dispatch, then step, then the regions.
-const LINK = 0, READ = 1, DISPATCH = 2, STEP = 3, T_HANDLER = 0, T_STEP = 1, T_READ = 2;
-function buildModule(functions, step) {
-  const bodies = [step, ...functions].map(f => { const b = f.bytes(), n = []; uleb(n, b.length); return n.concat(b); });
+// Function indices: imports, then what all regions of a module share, then the regions.
+const SLOW_LINK = 0, READ = 1, SLOW_JUMP = 2, STEP = 3, LINK = 4, JUMP = 5, REGIONS = 6, T_HANDLER = 0, T_STEP = 1, T_READ = 2;
+function buildModule(functions, shared) {
+  const all = [...shared, ...functions], bodies = all.map(f => { const b = f.bytes(), n = []; uleb(n, b.length); return n.concat(b); });
   return Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
     ...section(1, vector([[0x60, 1, I32, 0], [0x60, 5, I64, I64, I32, I32, I32, 1, I32], [0x60, 3, I32, I64, I32, 1, I64]])),
     ...section(2, vector([
@@ -95,13 +96,16 @@ function buildModule(functions, step) {
       [...text("e"), ...text("link"), 0, T_HANDLER],
       [...text("e"), ...text("read"), 0, T_READ],
       [...text("e"), ...text("dispatch"), 0, T_HANDLER]])),
-    ...section(3, vector([[T_STEP], ...functions.map(() => [T_HANDLER])])),
-    ...section(7, vector(functions.map((_, n) => { const i = []; uleb(i, n + STEP + 1); return [...text("f" + n), 0, ...i]; }))),
-    ...section(0, [...text("metadata.code.branch_hint"), ...vector([step, ...functions].flatMap((f, n) => f.hints.length ? [f.hintBytes(n + STEP)] : []))]),
+    ...section(3, vector([[T_STEP], [T_HANDLER], [T_HANDLER], ...functions.map(() => [T_HANDLER])])),
+    ...section(7, vector(functions.map((_, n) => { const i = []; uleb(i, n + REGIONS); return [...text("f" + n), 0, ...i]; }))),
+    ...section(0, [...text("metadata.code.branch_hint"), ...vector(all.flatMap((f, n) => f.hints.length ? [f.hintBytes(n + STEP)] : []))]),
     ...section(10, vector(bodies))]);
 }
 
 // ---- reading the decoded code
+// Places in a bxInstruction_c: its handler, the trace it is linked to, its
+// length (of its group), and the stamp of the link.
+const HANDLER = 0, NEXT = 4, LENGTH = 10, LINK_STAMP = 28;
 const SIZES = { b: 1, w: 2, d: 4, q: 8 };
 const CC = { O: 1, NO: 1, B: 1, NB: 1, Z: 1, NZ: 1, BE: 1, NBE: 1, S: 1, NS: 1, P: 1, NP: 1, L: 1, NL: 1, LE: 1, NLE: 1 };
 
@@ -122,9 +126,9 @@ function classify(name) {
   if ((m = /^(?:XOR|SUB)_(?:E([wdq])G\1|G([wdq])E\2)_ZERO_IDIOM$/.exec(name))) return { k: "zero", size: SIZES[m[1] ?? m[2]], writes: 1 };
   if ((m = /^TEST_E([wdq])G\1_IDIOM$/.exec(name))) return { k: "alu", op: "TEST", size: SIZES[m[1]], form: "same", writes: 1 };
   if ((m = /^(ADD|SUB|AND|OR|XOR|CMP|TEST)_(\w+)$/.exec(name))) {
-    const f = /^(?:E([bwdq])G\1|G([bwdq])E\2|E([bwdq])(?:Id|Iw|Ib|sIb)|(AL)Ib|(EAX)Id|(RAX)Id)$/.exec(m[2]);
+    const f = /^(?:E([bwdq])G\1|G([bwdq])E\2|E([bwdq])(?:Id|Iw|Ib|sIb)|(AL)Ib|(EAX)Id|(RAX)Id|(AX)Iw)$/.exec(m[2]);
     if (!f) return null;
-    const size = SIZES[f[1] ?? f[2] ?? f[3] ?? (f[4] ? "b" : f[5] ? "d" : "q")];
+    const size = SIZES[f[1] ?? f[2] ?? f[3] ?? (f[4] ? "b" : f[5] ? "d" : f[6] ? "q" : "w")];
     return { k: "alu", op: m[1], size, form: f[1] ? "EG" : f[2] ? "GE" : "I", writes: 1 };
   }
   if ((m = /^(INC|DEC|NEG|NOT)_E([dq])$/.exec(name))) return { k: "unary", op: m[1], size: SIZES[m[2]], writes: m[1] === "NOT" ? 0 : m[1] === "NEG" ? 1 : 2 };
@@ -133,7 +137,7 @@ function classify(name) {
   if (name === "MOV_RRXIq") return { k: "mov", size: 8, form: "Iq" };
   if ((m = /^MOV(ZX|SX|SXD)_G([dq])E([bwd])$/.exec(name))) return { k: "movx", signed: m[1] !== "ZX", to: SIZES[m[2]], size: SIZES[m[3]] };
   if ((m = /^LEA_G([dq])M$/.exec(name))) return { k: "lea", size: SIZES[m[1]] };
-  if ((m = /^(SHL|SHR|SAR)_E([dq])(Ib|I1|)$/.exec(name))) return { k: "shift", op: m[1], size: SIZES[m[2]], cl: !m[3], writes: 3 };
+  if ((m = /^(SHL|SHR|SAR)_E([bwdq])(Ib|I1|)$/.exec(name))) return !m[3] && "bw".includes(m[2]) ? null : { k: "shift", op: m[1], size: SIZES[m[2]], cl: !m[3], writes: 3 };
   if ((m = /^(ROL|ROR)_E([dq])(Ib|I1)$/.exec(name))) return { k: "rotate", left: m[1] === "ROL", size: SIZES[m[2]], reads: 1, writes: 2 };
   if ((m = /^RORX_G([dq])E\1Ib$/.exec(name))) return { k: "rorx", size: SIZES[m[1]] };
   if ((m = /^(SHL|SHR|SAR)X_G([dq])E\2B\2$/.exec(name))) return { k: "shiftx", op: m[1], size: SIZES[m[2]] };
@@ -144,9 +148,12 @@ function classify(name) {
   if ((m = /^(BSF|BSR|TZCNT|LZCNT|POPCNT)_G([dq])E\2$/.exec(name))) return { k: "count", op: m[1], size: SIZES[m[2]], writes: 1 };
   if ((m = /^CMOV(\w+)_G([dq])E\2$/.exec(name)) && CC[m[1]]) return { k: "cmov", cc: m[1], size: SIZES[m[2]], reads: 1 };
   if ((m = /^SET(\w+)_Eb$/.exec(name)) && CC[m[1]]) return { k: "set", cc: m[1], size: 1, reads: 1 };
+  if ((m = /^(CMPXCHG|XADD|XCHG)_E([bdq])G\2$/.exec(name)) && (m[1] === "XCHG" || m[2] !== "b")) // only with memory
+    return { k: m[1] === "XCHG" ? "swap" : m[1].toLowerCase(), size: SIZES[m[2]], writes: m[1] === "XCHG" ? 0 : 1 };
+  if ((m = /^CRC32_GdE([bwdq])$/.exec(name))) return { k: "crc", size: SIZES[m[1]] };
   if (name === "PUSH_Eq") return { k: "push" };
   if (name === "POP_Eq") return { k: "pop" };
-  if ((m = /^(ADC|SBB)_(?:E([dq])G\2|G([dq])E\3|E([dq])(?:Id|sIb))$/.exec(name))) // the others are rare
+  if ((m = /^(ADC|SBB)_(?:E([wdq])G\2|G([wdq])E\3|E([wdq])(?:Id|Iw|sIb))$/.exec(name))) // bytes are rare
     return { k: "alu", op: m[1], size: SIZES[m[2] ?? m[3] ?? m[4]], form: m[2] ? "EG" : m[3] ? "GE" : "I", reads: 1, writes: 1 };
   if ((m = /^AD([CO])X_G([dq])E\2$/.exec(name))) return { k: "adx", of: m[1] === "O", size: SIZES[m[2]], reads: 1, writes: 2 };
   const v = describe(name);
@@ -159,7 +166,7 @@ function classify(name) {
 // Handlers that touch neither registers nor flags of ours: nothing to reload.
 const LEAVES_STATE = /^(?:V(?:128|256)_)?V?(MOV(APS|UPS|DQA|DQU|APD|UPD|SS|SD|HPS|HPD|LPS|LPD)|ZEROUPPER|PREFETCH|PXOR|XORPS|XORPD|POR|PAND|PADD|PSUB|PCMP(EQ|GT)|PUNPCK|PSHUF|PSRL|PSLL|PSRA|PMAX|PMIN|SHUFP|UNPCK|PALIGN|ADDS|SUBS|MULS|DIVS|SQRT|ANDP|ORP|AESENC|AESDEC|CVTDQ|CVTTPS|INSERTPS|PCLMUL|PBLEND)/;
 
-const MEMORY_KINDS = new Set(["alu", "mov", "movx", "unary", "shift", "cmov", "set", "calli", "jmpi", "adx", "imul", "mul", "mulx", "rotate", "rorx", "shiftx", "andn", "movbe", "bit", "count", "vector"]);
+const MEMORY_KINDS = new Set(["alu", "mov", "movx", "unary", "shift", "cmov", "set", "calli", "jmpi", "adx", "imul", "mul", "mulx", "rotate", "rorx", "shiftx", "andn", "movbe", "bit", "count", "vector", "pushm", "cmpxchg", "xadd", "swap", "crc"]);
 
 // Addresses in the emulator, the names of opcodes, and what they do to the flow.
 function environment(M, { count = false } = {}) {
@@ -232,8 +239,10 @@ class Jit {
   // Is this form of the instruction translated here?
   canDo(i) {
     if (i.k === "other" || this.skip.has(i.k) || this.skip.has(i.k + (i.reg ? "R" : "M"))) return false;
-    if (i.lock && i.k !== "nop" && !(i.k === "alu" || i.k === "unary")) return false;
-    if (i.rep && !(i.k === "nop" || ["adx", "vector", "count"].includes(i.k) || ["jmp", "jcc", "call", "calli", "jmpi", "ret"].includes(i.k))) return false;
+    if (i.k === "push" && i.form !== "I" && !i.reg) i.k = "pushm";
+    if (["cmpxchg", "xadd", "swap"].includes(i.k)) { if (i.reg) return false; }
+    else if (i.lock && i.k !== "nop" && !(i.k === "alu" || i.k === "unary")) return false;
+    if (i.rep && !(i.k === "nop" || ["adx", "vector", "count", "crc"].includes(i.k) || ["jmp", "jcc", "call", "calli", "jmpi", "ret"].includes(i.k))) return false;
     if (MEMORY_KINDS.has(i.k) && !i.reg && i.form !== "Iq" || i.k === "lea") {
       if (!i.as64 || i.base > 16 && i.base !== 19) return false;
       if (i.k !== "lea" && i.seg > 5 && i.seg !== 7) return false;
@@ -250,8 +259,8 @@ class Jit {
       return true;
     }
     if (i.k === "rotate" || i.k === "rorx") { i.count = (i.name.endsWith("I1") ? 1 : i.ib) & (i.size * 8 - 1); return i.count !== 0; }
-    if (i.k === "shift" && !i.cl) { i.count = (i.name.endsWith("I1") ? 1 : i.ib) & (i.size * 8 - 1); if (!i.count) return false; }
-    if ((i.k === "push" && i.form !== "I" || i.k === "pop" || i.k === "xchg") && !i.reg) return false;
+    if (i.k === "shift" && !i.cl) { i.count = (i.name.endsWith("I1") ? 1 : i.ib) & (i.size === 8 ? 63 : 31); if (!i.count || i.count >= i.size * 8) return false; }
+    if ((i.k === "pop" || i.k === "xchg") && !i.reg) return false;
     return true;
   }
 
@@ -499,7 +508,7 @@ class Jit {
     // Leave at an instruction boundary: rip leaves the next RIP.
     const leaveTo = (rip, how, link) => {
       spill(); setRip(rip); setPrevious(rip); count(); counted(how);
-      if (link) c.i32(copyOf(link)).returnCall(LINK); else if (how === "exitHandler") c.i32(0).returnCall(DISPATCH); else c.op("return");
+      if (link) c.i32(copyOf(link)).returnCall(LINK); else if (how === "exitHandler") c.i32(0).returnCall(JUMP); else c.op("return");
     };
     // The interpreter's handler runs instruction i and what follows.
     const handOver = i => {
@@ -896,6 +905,15 @@ class Jit {
           c.get(res).i64(1).op("i64xor").i64(8).op("i64shl").set(f.rest); // PF is 0
           flags = f; c.get(res).set(R(i.dst)); return;
         }
+        case "crc": { // a lookup for each byte, in tables of the emulator (crc32.cc)
+          const v = i.reg ? temp(I64) : loadValue(i, size), crc = temp(I64), x = temp(I64);
+          if (i.reg) readReg(i, i.src, size).set(v);
+          readReg(i, i.dst, 4).tee(crc).get(v).op("i64xor").set(x);
+          if (size < 4) c.get(crc).i64(8 * size).op("i64shr_u"); else c.i64(0);
+          c.op("wrap");
+          for (let n = 0; n < size; n++) c.get(x).i64(8 * n).op("i64shr_u").op("wrap").i32(255).op("i32and").i32(2).op("i32shl").load32(this.o.crc + 1024 * (size - 1 - n)).op("i32xor");
+          c.op("extend_u").set(R(i.dst)); return;
+        }
         case "bswap": readReg(i, i.dst, size); swapped(size); c.set(R(i.dst)); return;
         case "movbe": {
           if (form === "GE") { const v = loadValue(i, size); c.get(v); swapped(size); c.set(R(i.dst)); return; }
@@ -972,6 +990,29 @@ class Jit {
             c.get(R(4)).i64(8).op("i64sub").set(R(4));
           });
           return;
+        case "pushm": {
+          const v = loadValue(i, 8);
+          memory(stackSlot(i, -8), 8, true, () => { host().get(v).store(8); c.get(R(4)).i64(8).op("i64sub").set(R(4)); });
+          return;
+        }
+        case "cmpxchg": memory(i, size, true, () => { // it writes in any case
+          const a = temp(I64), m = temp(I64);
+          readReg(i, 0, size).set(a); host().load(size).set(m);
+          alu("CMP", size, a, m);
+          host(); readReg(i, i.src, size).get(m).get(a).get(m).op("i64eq").op("select").store(size);
+          c.get(R(0)).get(m).get(a).get(m).op("i64eq").op("select").set(R(0));
+        }); return;
+        case "xadd": memory(i, size, true, () => {
+          const m = temp(I64), b = temp(I64);
+          readReg(i, i.src, size).set(b); host().load(size).set(m);
+          const res = alu("ADD", size, m, b);
+          host().get(res).store(size); c.get(m).set(R(i.src));
+        }); return;
+        case "swap": memory(i, size, true, () => {
+          const m = temp(I64);
+          host().load(size).set(m); host(); readReg(i, i.src, size).store(size);
+          writeReg(i, i.src, size, () => c.get(m));
+        }); return;
         case "pop": {
           const v = loadValue(stackSlot(i, 0), 8);
           c.get(R(4)).i64(8).op("i64add").set(R(4)); c.get(v).set(R(i.dst)); return;
@@ -1101,6 +1142,10 @@ class Jit {
       case "zero": write(i.dst, size); break;
       case "lea": write(i.dst); break;
       case "push": if (i.form !== "I") read(i.dst); read(4); write(4); break;
+      case "pushm": read(4); write(4); break;
+      case "cmpxchg": read(0); write(0); read(i.src); break;
+      case "xadd": read(i.src); write(i.src); break;
+      case "swap": read(i.src, size); write(i.src, size); break;
       case "pop": read(4); write(4); write(i.dst); break;
       case "leave": read(5); write(4); write(5); break;
       case "cdqe": read(0); write(0); break;
@@ -1124,6 +1169,7 @@ class Jit {
       case "rorx": if (i.reg) read(i.src); write(i.dst); break;
       case "shiftx": if (i.reg) read(i.src); read(i.src2); write(i.dst); break;
       case "andn": read(i.src); if (i.reg) read(i.src2); write(i.dst); break;
+      case "crc": read(i.dst); if (i.reg) read(i.src, size); write(i.dst); break;
       case "bswap": read(i.dst); write(i.dst); break;
       case "movbe": if (i.form === "GE") write(i.dst); else read(i.src); break;
       case "bit": read(i.dst); if (i.by === "G") read(i.src); if (i.op) write(i.dst); break;
@@ -1191,5 +1237,44 @@ class Jit {
     c.i32(o.asyncEvent).load32();
     return c;
   }
+  // From one region straight to the next one, with the checks of linkTrace() and
+  // td_jit_dispatch(). All else is up to these: no valid link, an event is due,
+  // or code that is not translated, which they take samples of.
+  // proceed: no event. go: next is a decoded instruction, or 0.
+  proceed(c) {
+    const o = this.o;
+    c.i32(o.asyncEvent).load32().op("i32eqz");
+    c.i32(o.icount).load32().i32(o.lastSync).load32().op("i32sub").i32(o.countdown).load32().op("i32lt_u").op("i32and");
+  }
+  go(c, next) {
+    const o = this.o;
+    c.get(next).i32(0).op("i32ne").op("i32and").get(next).load32(HANDLER).i32(o.base).op("i32ge_u").op("i32and").if(true);
+    c.i32(o.rip).i32(o.rip).load(8).get(next).load8(LENGTH).op("extend_u").op("i64add").store(8);
+    c.get(next).get(next).load32(HANDLER).returnCallIndirect(T_HANDLER);
+    c.end();
+  }
+  // link(i): i keeps the link in its copy.
+  linkFunction() {
+    const c = new Code(1), o = this.o, next = c.local(I32);
+    this.proceed(c);
+    c.get(0).load32(LINK_STAMP).i32(o.linkStamp).load32().op("i32ge_u").op("i32and");
+    c.get(0).load32(NEXT).set(next);
+    this.go(c, next);
+    c.get(0).returnCall(SLOW_LINK);
+    return c;
+  }
+  // jump(0): to RIP, by the table of td_jit_dispatch().
+  jumpFunction() {
+    const c = new Code(1), o = this.o, rip = c.local(I64), at = c.local(I32), next = c.local(I32);
+    c.i32(o.rip).load(8).tee(rip).get(rip).i64(12).op("i64shr_u").op("i64xor").op("wrap").i32(o.jumpCount - 1).op("i32and").i32(4).op("i32shl").i32(o.jumps).op("i32add").set(at);
+    this.proceed(c);
+    c.get(at).load(8).get(rip).i32(o.userPl).load8().op("extend_u").i64(62).op("i64shl").op("i64xor").op("i64eq").op("i32and");
+    c.get(at).load32(8).i32(o.linkStamp).load32().op("i32eq").op("i32and");
+    c.get(at).load32(12).set(next);
+    this.go(c, next);
+    c.i32(0).returnCall(SLOW_JUMP);
+    return c;
+  }
+  shared() { return [this.stepFunction(), this.linkFunction(), this.jumpFunction()]; }
 }
 module.exports = { Jit, Code, buildModule, classify, environment, COUNTERS };

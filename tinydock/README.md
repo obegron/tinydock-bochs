@@ -44,6 +44,13 @@ of the first instruction of a decoded trace, so links between traces and
 self-modifying code work as before. What is not translated runs in the
 interpreter's own handlers.
 
+- After a jump to another page only `cpu_loop` knows the physical address, so the
+  sample is taken there. Before that, functions called from another page were
+  hardly ever found: 38% of all starts of code in a PostgreSQL test.
+- Translated code goes straight to the next region when that is translated too.
+  The two functions for it are in each module (`linkFunction` and
+  `jumpFunction` in `jit.cjs`) and make the same checks as `linkTrace` and
+  `td_jit_dispatch`: keep them the same.
 - Code is hot after 3 samples. Half of all samples are forgotten every 8 s.
   Without that, an idle k3s cluster translated about 70 regions a second forever
   and gained nothing: 97% of a core instead of 69%.
@@ -58,6 +65,8 @@ interpreter's own handlers.
   `--jit='{"eager":0,"threshold":1,"limit":1,"delay":20,"share":0}'` (late
   results, much freed) and `--jit='{"eager":1,"links":300}'`. Then use
   containers on a bridge network: those checks missed a bug in it once.
+- A new instruction needs a case in the random sequences of `cpucheck.c`. Plant a
+  bug in its translation to see that they find it: several were missed before.
 
 How it came about, with all measurements: branch `jit-study`,
 `tinydock/JIT-NOTES.md`.

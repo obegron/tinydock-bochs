@@ -20,7 +20,7 @@ class Translator {
     }
     out.used = jit.next - block;
     if (made.length) {
-      const bytes = buildModule(made, jit.stepFunction()); out.size = bytes.length;
+      const bytes = buildModule(made, jit.shared()); out.size = bytes.length;
       out.generateMs = performance.now() - t; t = performance.now();
       try { out.module = new WebAssembly.Module(bytes); }
       catch (e) { out.errors.push(e.message); out.rejected.push(...out.regions.map(r => r.key)); out.regions = []; }

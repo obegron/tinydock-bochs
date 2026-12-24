@@ -50,6 +50,9 @@ static struct CRC32C_Table {
   }
 } crc32c;
 
+// For the JIT, which does the same lookups.
+const void *td_crc32c_tables(void) { return crc32c.table; }
+
 BX_CPP_INLINE Bit32u crc32c_byte(Bit32u crc, Bit8u value)
 {
   return (crc >> 8) ^ crc32c.table[0][(crc ^ value) & 0xff];
