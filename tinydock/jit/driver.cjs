@@ -265,6 +265,7 @@ class Driver {
   report() {
     const v = new DataView(this.memory.buffer), counts = {}, { counters, icount } = this.env.o;
     if (counters) COUNTERS.forEach((n, i) => { counts[n] = Number(v.getBigUint64(counters + i * 8, true)); });
+    if (counters) counts.stepsOf = Object.fromEntries(this.env.names.map((n, op) => [n, Number(v.getBigUint64(this.env.o.stepsOf + op * 8, true))]).filter(x => x[1]).sort((a, b) => b[1] - a[1]).slice(0, 60));
     return { ...this.stats, kept: this.total, table: this.table.length - this.base, icount: Number(v.getBigUint64(icount, true)), waiting: this.waiting.size, ...counts };
   }
 }

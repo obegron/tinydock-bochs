@@ -6,13 +6,14 @@
 // page with code, instructions not known here) runs the interpreter's own
 // handler for that one instruction, with the state written back.
 
+const { describe, V } = require("./vector.cjs");
 const LAYOUT = ["regs", "rip", "prevRip", "icount", "lastSync", "asyncEvent", "flagResult", "flagAux", "tlb",
   "alignMask", "userPl", "entries", "pool", "mode", "fsBase", "gsBase", "countdown", "stamps",
   "tlbSize", "tlbCount", "tlbPpf", "tlbHost", "tlbAccess", "instrSize", "entrySize", "entryCount",
   "inserted", "countdownSize", "poolCount", "pageBias", "pageAddr", "xmm", "linkStamp"];
 
 // ---- WebAssembly encoding
-const I32 = 0x7f, I64 = 0x7e, VOID = 0x40;
+const I32 = 0x7f, I64 = 0x7e, V128 = 0x7b, VOID = 0x40;
 function uleb(out, n) { do { let b = n % 128; n = Math.floor(n / 128); out.push(n ? b | 128 : b); } while (n); }
 function sleb(out, n) { // BigInt or number
   n = BigInt(n);
@@ -22,7 +23,7 @@ const O = { // opcodes without immediates
   return: 0x0f, drop: 0x1a, select: 0x1b,
   i32eqz: 0x45, i32eq: 0x46, i32ne: 0x47, i32lt_s: 0x48, i32lt_u: 0x49, i32ge_s: 0x4e, i32ge_u: 0x4f,
   i64eqz: 0x50, i64eq: 0x51, i64ne: 0x52, i64lt_s: 0x53, i64lt_u: 0x54, i64gt_s: 0x55, i64gt_u: 0x56, i64le_s: 0x57, i64le_u: 0x58, i64ge_s: 0x59, i64ge_u: 0x5a,
-  i32add: 0x6a, i32sub: 0x6b, i32and: 0x71, i32or: 0x72, i32xor: 0x73, i32shl: 0x74, i32shr_s: 0x75, i32shr_u: 0x76,
+  i32add: 0x6a, i32sub: 0x6b, i32and: 0x71, i32or: 0x72, i32xor: 0x73, i32shl: 0x74, i32shr_s: 0x75, i32shr_u: 0x76, i32rotl: 0x77,
   i64clz: 0x79, i64ctz: 0x7a, i64popcnt: 0x7b, i64add: 0x7c, i64sub: 0x7d, i64mul: 0x7e, i64and: 0x83, i64or: 0x84, i64xor: 0x85, i64shl: 0x86, i64shr_s: 0x87, i64shr_u: 0x88, i64rotl: 0x89, i64rotr: 0x8a,
   wrap: 0xa7, extend_s: 0xac, extend_u: 0xad, i32ext8: 0xc0, i32ext16: 0xc1, i64ext8: 0xc2, i64ext16: 0xc3, i64ext32: 0xc4,
 };
@@ -42,6 +43,15 @@ class Code {
   store(size, offset = 0) { this.b.push(STORE[size], ALIGN[size]); uleb(this.b, offset); return this; }
   load32(offset = 0) { this.b.push(0x28, 2); uleb(this.b, offset); return this; }
   store32(offset = 0) { this.b.push(0x36, 2); uleb(this.b, offset); return this; }
+  // vectors: op from V, and what follows it
+  v(op) { this.b.push(0xfd); uleb(this.b, op); return this; }
+  vload(offset = 0) { return this.vmemory(V.load, offset); }
+  vstore(offset = 0) { return this.vmemory(V.store, offset); }
+  vmemory(op, offset = 0) { this.v(op); this.b.push(0); uleb(this.b, offset); return this; }
+  vbytes(list) { this.v(V.const); this.b.push(...list); return this; }
+  vconst(byte) { return this.vbytes(Array(16).fill(byte)); }
+  shuffle(list) { if (list.length !== 16 || list.some(l => !(l >= 0 && l < 32))) throw new Error("shuffle " + list); this.v(V.shuffle); this.b.push(...list); return this; }
+  lane(op, n) { this.v(op); this.b.push(n); return this; }
   // likely: a hint. What is not likely goes out of the way of the hot code.
   if(likely, type = VOID) { if (likely !== undefined) this.hints.push(this.b.length, likely ? 1 : 0); this.b.push(0x04, type); this.depth++; return this; }
   else() { this.b.push(0x05); return this; }
@@ -124,7 +134,14 @@ function classify(name) {
   if ((m = /^MOV(ZX|SX|SXD)_G([dq])E([bwd])$/.exec(name))) return { k: "movx", signed: m[1] !== "ZX", to: SIZES[m[2]], size: SIZES[m[3]] };
   if ((m = /^LEA_G([dq])M$/.exec(name))) return { k: "lea", size: SIZES[m[1]] };
   if ((m = /^(SHL|SHR|SAR)_E([dq])(Ib|I1|)$/.exec(name))) return { k: "shift", op: m[1], size: SIZES[m[2]], cl: !m[3], writes: 3 };
-  if ((m = /^(ROL|ROR)_E([dq])Ib$/.exec(name))) return null;
+  if ((m = /^(ROL|ROR)_E([dq])(Ib|I1)$/.exec(name))) return { k: "rotate", left: m[1] === "ROL", size: SIZES[m[2]], reads: 1, writes: 2 };
+  if ((m = /^RORX_G([dq])E\1Ib$/.exec(name))) return { k: "rorx", size: SIZES[m[1]] };
+  if ((m = /^(SHL|SHR|SAR)X_G([dq])E\2B\2$/.exec(name))) return { k: "shiftx", op: m[1], size: SIZES[m[2]] };
+  if ((m = /^ANDN_G([dq])B\1E\1$/.exec(name))) return { k: "andn", size: SIZES[m[1]], writes: 1 };
+  if ((m = /^BSWAP_(ERX|RRX)$/.exec(name))) return { k: "bswap", size: m[1] === "ERX" ? 4 : 8 };
+  if ((m = /^MOVBE_(?:G([dq])M\1|M([dq])G\2)$/.exec(name))) return { k: "movbe", size: SIZES[m[1] ?? m[2]], form: m[1] ? "GE" : "EG" };
+  if ((m = /^BT([SRC]?)_E([dq])(Ib|G\2)$/.exec(name))) return { k: "bit", op: m[1], size: SIZES[m[2]], by: m[3] === "Ib" ? "I" : "G", reads: 1, writes: 2 };
+  if ((m = /^(BSF|BSR|TZCNT|LZCNT|POPCNT)_G([dq])E\2$/.exec(name))) return { k: "count", op: m[1], size: SIZES[m[2]], writes: 1 };
   if ((m = /^CMOV(\w+)_G([dq])E\2$/.exec(name)) && CC[m[1]]) return { k: "cmov", cc: m[1], size: SIZES[m[2]], reads: 1 };
   if ((m = /^SET(\w+)_Eb$/.exec(name)) && CC[m[1]]) return { k: "set", cc: m[1], size: 1, reads: 1 };
   if (name === "PUSH_Eq") return { k: "push" };
@@ -132,6 +149,8 @@ function classify(name) {
   if ((m = /^(ADC|SBB)_(?:E([dq])G\2|G([dq])E\3|E([dq])(?:Id|sIb))$/.exec(name))) // the others are rare
     return { k: "alu", op: m[1], size: SIZES[m[2] ?? m[3] ?? m[4]], form: m[2] ? "EG" : m[3] ? "GE" : "I", reads: 1, writes: 1 };
   if ((m = /^AD([CO])X_G([dq])E\2$/.exec(name))) return { k: "adx", of: m[1] === "O", size: SIZES[m[2]], reads: 1, writes: 2 };
+  const v = describe(name);
+  if (v) return { k: "vector", v };
   if ((m = /^IMUL_G([dq])E\1(Id|sIb|)$/.exec(name))) return { k: "imul", size: SIZES[m[1]], three: !!m[2], writes: 1 };
   if ((m = /^MUL_(RAXEq|EAXEd)$/.exec(name))) return { k: "mul", size: m[1] === "RAXEq" ? 8 : 4, writes: 1 };
   if ((m = /^MULX_G([dq])B\1E\1$/.exec(name))) return { k: "mulx", size: SIZES[m[1]] };
@@ -140,7 +159,7 @@ function classify(name) {
 // Handlers that touch neither registers nor flags of ours: nothing to reload.
 const LEAVES_STATE = /^(?:V(?:128|256)_)?V?(MOV(APS|UPS|DQA|DQU|APD|UPD|SS|SD|HPS|HPD|LPS|LPD)|ZEROUPPER|PREFETCH|PXOR|XORPS|XORPD|POR|PAND|PADD|PSUB|PCMP(EQ|GT)|PUNPCK|PSHUF|PSRL|PSLL|PSRA|PMAX|PMIN|SHUFP|UNPCK|PALIGN|ADDS|SUBS|MULS|DIVS|SQRT|ANDP|ORP|AESENC|AESDEC|CVTDQ|CVTTPS|INSERTPS|PCLMUL|PBLEND)/;
 
-const MEMORY_KINDS = new Set(["alu", "mov", "movx", "unary", "shift", "cmov", "set", "calli", "jmpi", "adx", "imul", "mul", "mulx"]);
+const MEMORY_KINDS = new Set(["alu", "mov", "movx", "unary", "shift", "cmov", "set", "calli", "jmpi", "adx", "imul", "mul", "mulx", "rotate", "rorx", "shiftx", "andn", "movbe", "bit", "count", "vector"]);
 
 // Addresses in the emulator, the names of opcodes, and what they do to the flow.
 function environment(M, { count = false } = {}) {
@@ -155,6 +174,7 @@ function environment(M, { count = false } = {}) {
     while (heap[p]) s += String.fromCharCode(heap[p++]);
     names.push(s); heap[flow + op] = /^(J|CALL|RET)/.test(s) ? kinds[classify(s)?.k] ?? 0 : 0;
   }
+  if (count) { o.stepsOf = M._malloc(names.length * 8) >>> 0; new Uint8Array(M.wasmMemory.buffer, o.stepsOf, names.length * 8).fill(0); }
   return { o, names };
 }
 const COUNTERS = ["entries", "instructions", "steps", "slowReads", "exitLink", "exitPlain", "exitHandler", "exitTurn"];
@@ -192,6 +212,7 @@ class Jit {
     this.fills.push([at, i.at]);
     return at;
   }
+  second(i) { return this.dv.getUint32(i.at + 4, true); } // what a handler that loads the operand goes on with
   handler(i) { return this.dv.getUint32(this.handlers + (i.at - this.instructions) / this.o.instrSize * 4, true); }
   instruction(at, offset) {
     const v = this.view(), op = v.getUint16(at + 8, true);
@@ -201,7 +222,7 @@ class Jit {
     const i = {
       at, offset, op, len, end: offset + len, groupEnd: offset + group, name: this.names[op], ...(kind ?? { k: "other" }),
       reg: !!(info & 16), as64: !!(info & 2), ext: !!(info & 32), lock: info >> 6 === 1, rep: info >> 6 >= 2,
-      dst: v.getUint8(at + 12), src: v.getUint8(at + 13), src2: v.getUint8(at + 14), seg: v.getUint8(at + 16), base: v.getUint8(at + 17), index: v.getUint8(at + 18), scale: v.getUint8(at + 19),
+      dst: v.getUint8(at + 12), src: v.getUint8(at + 13), src2: v.getUint8(at + 14), src3: v.getUint8(at + 15), length: v.getUint8(at + 25), seg: v.getUint8(at + 16), base: v.getUint8(at + 17), index: v.getUint8(at + 18), scale: v.getUint8(at + 19),
       id: v.getInt32(at + 24, true), ib: v.getUint8(at + 24), disp: v.getInt32(at + 28, true), iq: v.getBigUint64(at + 24, true),
     };
     if (!this.canDo(i)) { i.k = "other"; i.reads = i.writes = 0; }
@@ -212,11 +233,23 @@ class Jit {
   canDo(i) {
     if (i.k === "other" || this.skip.has(i.k) || this.skip.has(i.k + (i.reg ? "R" : "M"))) return false;
     if (i.lock && i.k !== "nop" && !(i.k === "alu" || i.k === "unary")) return false;
-    if (i.rep && !(i.k === "nop" || i.k === "adx" || ["jmp", "jcc", "call", "calli", "jmpi", "ret"].includes(i.k))) return false;
+    if (i.rep && !(i.k === "nop" || ["adx", "vector", "count"].includes(i.k) || ["jmp", "jcc", "call", "calli", "jmpi", "ret"].includes(i.k))) return false;
     if (MEMORY_KINDS.has(i.k) && !i.reg && i.form !== "Iq" || i.k === "lea") {
       if (!i.as64 || i.base > 16 && i.base !== 19) return false;
       if (i.k !== "lea" && i.seg > 5 && i.seg !== 7) return false;
     }
+    if (i.k === "bit" && !i.reg) return false;
+    if (i.k === "vector") {
+      const { v } = i;
+      if (!(this.mode & 4) || v.vex && !(this.mode & 8)) return false; // SSE or AVX is off: it faults
+      if (v.only && v.only !== (i.reg ? "r" : "m")) return false;
+      if (v.upper) { i.reg = true; return true; }
+      i.wide = v.wide ?? i.length === 2;
+      if (v.wide === undefined && i.length !== 1 && i.length !== 2) return false;
+      i.bytes = v.bytes ?? (i.wide ? 32 : 16);
+      return true;
+    }
+    if (i.k === "rotate" || i.k === "rorx") { i.count = (i.name.endsWith("I1") ? 1 : i.ib) & (i.size * 8 - 1); return i.count !== 0; }
     if (i.k === "shift" && !i.cl) { i.count = (i.name.endsWith("I1") ? 1 : i.ib) & (i.size * 8 - 1); if (!i.count) return false; }
     if ((i.k === "push" && i.form !== "I" || i.k === "pop" || i.k === "xchg") && !i.reg) return false;
     return true;
@@ -337,6 +370,7 @@ class Jit {
   }
 
   generate(pAddr, mode) {
+    this.mode = mode; // BX_FETCH_MODE_*
     const r = this.discover(pAddr, mode);
     if (!r) return null;
     this.analyse(r); this.flagsDead(r); this.placeRegisters(r);
@@ -347,6 +381,17 @@ class Jit {
     let writesFlags = false, loops = false, memoryUsed = false;
     for (const b of r.order) { if (b.header) loops = true; for (const i of b.code) { if (i.writes || i.k === "other") writesFlags = true; if (!["nop", "jcc", "jmp", "other", "lea", "zero"].includes(i.k) && (!i.reg || !MEMORY_KINDS.has(i.k))) memoryUsed = true; } }
     const temp = type => c.local(type);
+    // Halves of vector registers: number 2 * register + 1 for the upper one.
+    // Only within straight code: at the other joints all of them are in memory.
+    const vreg = [];
+    const H = h => vreg[h] ??= c.local(V128);
+    let vhave = new Set(), vdirty = new Set();
+    const vplace = h => o.xmm + h * 16;
+    const vneed = h => { if (!vhave.has(h)) { c.i32(vplace(h)).vload().set(H(h)); vhave.add(h); } };
+    const vget = h => { vneed(h); return c.get(H(h)); };
+    const vset = h => { c.set(H(h)); vhave.add(h); vdirty.add(h); };
+    const vspill = () => { for (const h of vdirty) c.i32(vplace(h)).get(H(h)).vstore(); };
+    const vflush = () => { vspill(); vhave = new Set(); vdirty = new Set(); };
     // Registers in locals and newer than memory, as bit masks. since: guest
     // instructions executed and not in icount are the local n (if live) + since.
     let have = 0, dirty = 0, since = 0, live = false;
@@ -435,6 +480,7 @@ class Jit {
 
     // ---- leaving
     const spill = () => {
+      vspill();
       for (let n = 0; n < 16; n++) if (dirty & 1 << n) c.i32(o.regs + n * 8).get(R(n)).store(8);
       if (flags.k !== "mem" && !flags.clean) {
         const f = flags;
@@ -466,7 +512,8 @@ class Jit {
     // Both ways out of a memory access must agree on n and since.
     const step = i => {
       spill();
-      counted("steps"); counted("instructions", () => pending().i32(1).op("i32add").op("extend_s"));
+      counted("steps"); if (this.counters) { const at = o.stepsOf + i.op * 8; c.i32(at).i32(at).load(8).i64(1).op("i64add").store(8); }
+      counted("instructions", () => pending().i32(1).op("i32add").op("extend_s"));
       const copy = copyOf(i);
       ripAt(i.offset)(); ripAt(i.end)(); pending().i32(copy).i32(this.handler(i)).call(STEP).if(false).op("return").end();
       limit();
@@ -487,7 +534,7 @@ class Jit {
       return c;
     };
     // address in ea -> entry in e; leaves i32: 1 when it is a plain hit
-    const lookup = (size, write) => {
+    const lookup = (size, write, aligned) => {
       c.get(L.ea).op("wrap").i32(size - 1).op("i32add").i32(7).op("i32shr_u").i32((o.tlbCount - 1) * 32).op("i32and").tee(L.e);
       c.load(8, o.tlb).get(L.ea).i64(-4096).op("i64and").op("i64eq");
       c.get(L.e).load32(o.tlb + o.tlbAccess).get(L.access); if (write) c.i32(2).op("i32shl");
@@ -495,6 +542,7 @@ class Jit {
       if (write) { // no decoded code in the page
         c.get(L.e).load(8, o.tlb + o.tlbPpf).i64(12).op("i64shr_u").op("wrap").i32(0xfffff).op("i32and").i32(2).op("i32shl").load32(o.stamps).op("i32eqz").op("i32and");
       }
+      if (aligned) c.get(L.ea).op("wrap").i32(size - 1).op("i32and").op("i32eqz").op("i32and");
       return c;
     };
     const host = () => c.get(L.e).load32(o.tlb + o.tlbHost).get(L.ea).op("wrap").i32(4095).op("i32and").op("i32or");
@@ -582,14 +630,16 @@ class Jit {
       return res;
     };
 
+    const split = () => {
+      if (flags.k === "split") return;
+      const f = { k: "split", cf: temp(I32), of: temp(I32), rest: temp(I64), r: temp(I64) };
+      condition("B"); c.set(f.cf); condition("O"); c.set(f.of);
+      aux(flags).i64(~0xc0000000n).op("i64and").set(f.rest); result(flags).set(f.r);
+      flags = f;
+    };
     // ADCX and ADOX: a plus b plus one flag, which gets the carry. The others stay.
     const adx = (i, a, b) => {
-      if (flags.k !== "split") {
-        const f = { k: "split", cf: temp(I32), of: temp(I32), rest: temp(I64), r: temp(I64) };
-        condition("B"); c.set(f.cf); condition("O"); c.set(f.of);
-        aux(flags).i64(~0xc0000000n).op("i64and").set(f.rest); result(flags).set(f.r);
-        flags = f;
-      }
+      split();
       const name = i.of ? "of" : "cf", cin = flags[name], carry = temp(I32), res = temp(I64);
       c.get(a).get(b).op("i64add").get(cin).op("extend_u").op("i64add").set(res);
       if (i.size === 8) c.get(res).get(a).op("i64lt_u").get(res).get(a).op("i64eq").get(cin).op("i32and").op("i32or").set(carry);
@@ -597,6 +647,21 @@ class Jit {
       flags = { ...flags, [name]: carry };
       return res;
     };
+    const bitOf = (l, n) => c.get(l).i64(n).op("i64shr_u").op("wrap").i32(1).op("i32and");
+    const rotated = (a, left, size) => { // leaves a rotated
+      if (size === 8) c.op(left ? "i64rotl" : "i64rotr"); else c.op("i32rotl").op("extend_u");
+    };
+    const rotate = (i, a) => { // the count is not 0
+      const res = temp(I64), top = i.size * 8 - 1; split();
+      if (i.size === 8) c.get(a).i64(i.count); else c.get(a).op("wrap").i32(i.left ? i.count : 32 - i.count);
+      rotated(a, i.left, i.size); c.set(res);
+      const cf = temp(I32), of = temp(I32);
+      bitOf(res, i.left ? 0 : top).set(cf); bitOf(res, i.left ? top : top - 1).get(cf).op("i32xor").set(of);
+      flags = { ...flags, cf, of };
+      return res;
+    };
+    // Reverse the bytes of the i64 on the stack.
+    const swapped = size => c.v(V.splat64).vconst(0).shuffle([...Array(size).keys()].map(n => size - 1 - n).concat(Array(16 - size).fill(16))).lane(V.extract64, 0);
     // The high half of a * b, unsigned. WebAssembly has the low half only.
     const highHalf = (a, b) => {
       const part = () => temp(I64), low = 0xffffffff, [al, ah, bl, bh, m, k] = [part(), part(), part(), part(), part(), part()];
@@ -618,18 +683,21 @@ class Jit {
     const canDo = i => i.k !== "other";
     // Leaves the state as after the instruction. Memory operands: value(a) gets
     // the loaded value in a local; the slow way runs the interpreter.
-    const memory = (i, size, write, fast) => {
+    const memory = (i, size, write, fast, aligned) => {
       const { use, def } = this.effects(i), writesHere = i.writes;
       need(use); // before the ways part
       address(i).set(L.ea);
-      const before = flags, dirtyBefore = dirty;
-      lookup(size, write).if(true);
+      const before = flags, dirtyBefore = dirty, vectors = [new Set(vhave), new Set(vdirty)];
+      lookup(size, write, aligned).if(true);
       fast();
       if (writesHere) materialise();
       const after = flags;
       c.else();
-      flags = before; dirty = dirtyBefore;
+      const after2 = [vhave, vdirty];
+      flags = before; dirty = dirtyBefore; [vhave, vdirty] = vectors;
       step(i.real ?? i);
+      [vhave, vdirty] = after2;
+      for (const h of vhave) if (!vectors[0].has(h) || i.k === "vector" && h >> 1 === i.dst) c.i32(vplace(h)).vload().set(H(h));
       for (let n = 0; n < 16; n++) if (def & 1 << n) c.i32(o.regs + n * 8).load(8).set(R(n));
       if (writesHere) { c.i32(o.flagResult).load(8).set(L.fr); c.i32(o.flagAux).load(8).set(L.fa); }
       wentSlow(1);
@@ -652,7 +720,7 @@ class Jit {
       limit();
       // The read is not repeated: it can be of a device. If it raised an event,
       // the region ends at the next turn of a loop, or before.
-      if (loops) c.i32(o.asyncEvent).load32().if(false).i32(-0x80000000).set(L.limit).end();
+      if (loops) c.i32(o.asyncEvent).load32().if(false).i32(-0x40000000).set(L.limit).end();
       wentSlow(0);
       c.end();
       return value;
@@ -666,6 +734,7 @@ class Jit {
       if (i.k === "other") {
         this.stepped++;
         step(i);
+        vhave = new Set(); vdirty = new Set();
         c.i32(0).set(L.n); live = true; since = -1; dirty = 0;
         if (!LEAVES_STATE.test(i.name)) { have = 0; flags = { k: "mem" }; }
         return;
@@ -674,6 +743,73 @@ class Jit {
       need(use);
       translate(i);
       have |= def; dirty |= def;
+    };
+    const vector = i => {
+      const { v } = i;
+      if (v.upper) { for (let n = 0; n < 16; n++) { c.i32(vplace(2 * n + 1)).vconst(0).vstore(); vhave.delete(2 * n + 1); vdirty.delete(2 * n + 1); } return; }
+      const halves = i.wide ? [0, 1] : [0], load = !i.reg && !v.store;
+      // the last source: from memory, or a register
+      const bReg = v.shift ? (v.vex ? i.src : i.dst) : v.sources === 2 && v.vex ? i.src2 : i.src;
+      const aReg = v.vex ? i.src : i.dst;
+      if (v.mask) { // PMOVMSKB and the like
+        const [op, bits] = v.mask;
+        vget(2 * bReg).v(op); if (i.wide) { vget(2 * bReg + 1).v(op).i32(bits).op("i32shl").op("i32or"); }
+        c.op("extend_u").set(R(i.dst)); return;
+      }
+      if (v.to === "g" && i.reg) { vget(2 * bReg); c.lane(V.extract64, 0); if (i.bytes === 4) trunc(4); c.set(R(i.dst)); return; }
+      if (v.from === "g" && i.reg) {
+        c.vconst(0); readReg(i, i.src, i.bytes); c.lane(V.replace64, 0); vset(2 * i.dst);
+        if (v.vex) { c.vconst(0); vset(2 * i.dst + 1); }
+        return;
+      }
+      if (v.store && !i.reg) {
+        const from = i.src;
+        for (const h of i.bytes === 32 ? [0, 1] : [0]) vneed(2 * from + h);
+        memory(i, i.bytes, true, () => {
+          if (i.bytes < 16) { host(); vget(2 * from).lane(V.extract64, 0).store(i.bytes); return; }
+          for (const h of i.bytes === 32 ? [0, 1] : [0]) { host(); vget(2 * from + h).vstore(16 * h); }
+        }, v.aligned);
+        return;
+      }
+      if (v.call) {
+        // The handler reads and writes registers in memory. It also counts itself in icount.
+        const sources = [i.dst, i.src, i.src2, i.src3 & 15, 0];
+        const store = () => { for (const h of vdirty) if (sources.includes(h >> 1)) { c.i32(vplace(h)).get(H(h)).vstore(); vdirty.delete(h); } };
+        const run = f => {
+          c.i32(copyOf(i)).i32(f).callIndirect(T_HANDLER);
+          c.get(L.n).i32(1).op("i32sub").set(L.n); live = true;
+          if (loops) c.get(L.limit).i32(1).op("i32sub").set(L.limit);
+          for (const h of [2 * i.dst, 2 * i.dst + 1]) { vhave.delete(h); vdirty.delete(h); }
+        };
+        if (i.reg) { store(); run(this.handler(i)); return; }
+        store();
+        memory(i, i.bytes, false, () => {
+          for (const h of halves) { c.i32(vplace(32 + h)); host().vload(16 * h).vstore(); }
+          run(this.second(i));
+        }, v.aligned);
+        return;
+      }
+      const make = value => { // into temporaries first: a source can be the destination
+        const out = halves.map(h => {
+          if (v.result === false && h) { c.vconst(0); } else v.make(c, { h, ib: i.ib, memory: load, a: n => vget(2 * aReg + n), b: value ?? (n => vget(2 * bReg + n)) });
+          const t = temp(V128); c.set(t); return t;
+        });
+        halves.forEach(h => { c.get(out[h]); vset(2 * i.dst + h); });
+        if (v.vex && !i.wide) { c.vconst(0); vset(2 * i.dst + 1); }
+      };
+      if (!load) { make(); return; }
+      if (v.sources === 2) for (const h of halves) vneed(2 * aReg + h);
+      memory(i, i.bytes, false, () => {
+        const parts = i.bytes === 32 ? [temp(V128), temp(V128)] : [temp(V128)];
+        parts.forEach((t, h) => {
+          host();
+          if (i.bytes >= 16) c.vload(16 * h);
+          else if (v.splat) c.vmemory({ 1: V.load8, 2: V.load16, 4: V.load32, 8: V.load64 }[i.bytes]);
+          else c.vmemory(i.bytes === 4 ? V.load32zero : V.load64zero);
+          c.set(t);
+        });
+        make(n => c.get(parts[n]));
+      }, v.aligned);
     };
     const translate = i => {
       const { size, form } = i;
@@ -724,6 +860,61 @@ class Jit {
           });
           return;
         }
+        case "rotate": {
+          if (i.reg) { const a = temp(I64); readReg(i, i.dst, size).set(a); const res = rotate(i, a); c.get(res).set(R(i.dst)); return; }
+          memory(i, size, true, () => { const a = temp(I64); host().load(size).set(a); const res = rotate(i, a); host().get(res).store(size); });
+          return;
+        }
+        case "rorx": case "shiftx": case "andn": case "count": {
+          const v = i.reg ? temp(I64) : loadValue(i, size), res = temp(I64), bits = size * 8;
+          if (i.reg) readReg(i, i.k === "andn" ? i.src2 : i.src, size).set(v);
+          if (i.k === "rorx") {
+            if (size === 8) c.get(v).i64(i.count); else c.get(v).op("wrap").i32(32 - i.count);
+            rotated(v, false, size); c.set(R(i.dst)); return;
+          }
+          if (i.k === "shiftx") {
+            if (i.op === "SAR") signed(() => c.get(v), size); else c.get(v);
+            c.get(R(i.src2)).i64(bits - 1).op("i64and").op({ SHL: "i64shl", SHR: "i64shr_u", SAR: "i64shr_s" }[i.op]);
+            if (i.op !== "SHR") trunc(size);
+            c.set(R(i.dst)); return;
+          }
+          const logic = l => { const r2 = size === 8 ? l : temp(I64); if (size !== 8) { signed(() => c.get(l), size); c.set(r2); } flags = { k: "logic", size, r: r2 }; };
+          if (i.k === "andn") { readReg(i, i.src, size).i64(-1).op("i64xor").get(v).op("i64and").set(res); logic(res); c.get(res).set(R(i.dst)); return; }
+          // BSF and BSR leave the register when there is no bit; only ZF is defined, for the source.
+          if (i.op === "BSF" || i.op === "BSR") {
+            if (i.op === "BSF") c.get(v).op("i64ctz"); else c.i64(63).get(v).op("i64clz").op("i64sub");
+            c.get(R(i.dst)).get(v).op("i64eqz").op("i32eqz").op("select").set(R(i.dst));
+            logic(v); return;
+          }
+          if (i.op === "TZCNT") { c.get(v); if (size === 4) c.i64(0x100000000).op("i64or"); c.op("i64ctz"); }
+          else if (i.op === "LZCNT") { c.get(v).op("i64clz"); if (size === 4) c.i64(32).op("i64sub"); }
+          else c.get(v).op("i64popcnt");
+          c.set(res);
+          const f = { k: "split", cf: temp(I32), of: temp(I32), rest: temp(I64), r: res };
+          if (i.op === "POPCNT") c.i32(0); else c.get(v).op("i64eqz");
+          c.set(f.cf).i32(0).set(f.of);
+          c.get(res).i64(1).op("i64xor").i64(8).op("i64shl").set(f.rest); // PF is 0
+          flags = f; c.get(res).set(R(i.dst)); return;
+        }
+        case "bswap": readReg(i, i.dst, size); swapped(size); c.set(R(i.dst)); return;
+        case "movbe": {
+          if (form === "GE") { const v = loadValue(i, size); c.get(v); swapped(size); c.set(R(i.dst)); return; }
+          memory(i, size, true, () => { host(); readReg(i, i.src, size); swapped(size); c.store(size); });
+          return;
+        }
+        case "bit": {
+          const a = temp(I64), n = temp(I64), cf = temp(I32); split();
+          readReg(i, i.dst, size).set(a);
+          if (i.by === "I") c.i64(i.ib & size * 8 - 1); else c.get(R(i.src)).i64(size * 8 - 1).op("i64and");
+          c.set(n);
+          c.get(a).get(n).op("i64shr_u").op("wrap").i32(1).op("i32and").set(cf);
+          flags = { ...flags, cf };
+          if (!i.op) return;
+          c.get(a).i64(1).get(n).op("i64shl");
+          if (i.op === "S") c.op("i64or"); else if (i.op === "C") c.op("i64xor"); else c.i64(-1).op("i64xor").op("i64and");
+          c.set(R(i.dst)); return;
+        }
+        case "vector": vector(i); return;
         case "adx": {
           const a = temp(I64), b = i.reg ? temp(I64) : loadValue(i, size);
           if (i.reg) readReg(i, i.src, size).set(b);
@@ -810,6 +1001,7 @@ class Jit {
       if (!inside(b, target)) { leaveTo(ripAt(target), link ? "exitLink" : "exitPlain", link); return; }
       const to = r.blocks.get(target);
       if (!to.merge && !to.header) { to.inline = true; tree(to); return; }
+      vflush();
       if (!to.dead) { if (writesFlags) materialise(); }
       need(to.have & ~have);
       pending().set(L.n); live = true; since = 0;
@@ -823,6 +1015,7 @@ class Jit {
     const body = b => {
       if (!b.inline) {
         have = b.have; dirty = b.dirty; since = 0; live = true;
+        vhave = new Set(); vdirty = new Set();
         flags = { k: writesFlags ? "local" : "mem" };
       }
       for (const i of b.code) {
@@ -831,9 +1024,9 @@ class Jit {
           since++;
           condition(i.cc);
           { const a = inside(b, i.target), z = inside(b, i.end); c.if(a === z ? undefined : a); }
-          const saved = [have, dirty, since, live, flags];
+          const saved = [have, dirty, since, live, flags, new Set(vhave), new Set(vdirty)];
           branch(b, i.target, i);
-          c.end(); [have, dirty, since, live, flags] = saved;
+          c.end(); [have, dirty, since, live, flags, vhave, vdirty] = saved;
           branch(b, i.end);
           return;
         }
@@ -927,6 +1120,15 @@ class Jit {
         if (i.form !== "I" && i.form !== "same" && (i.reg || i.form === "EG")) read(i.src, size);
         break;
       }
+      case "rotate": if (i.reg) { read(i.dst); write(i.dst); } break;
+      case "rorx": if (i.reg) read(i.src); write(i.dst); break;
+      case "shiftx": if (i.reg) read(i.src); read(i.src2); write(i.dst); break;
+      case "andn": read(i.src); if (i.reg) read(i.src2); write(i.dst); break;
+      case "bswap": read(i.dst); write(i.dst); break;
+      case "movbe": if (i.form === "GE") write(i.dst); else read(i.src); break;
+      case "bit": read(i.dst); if (i.by === "G") read(i.src); if (i.op) write(i.dst); break;
+      case "count": if (i.op[0] === "B") read(i.dst); if (i.reg) read(i.src); write(i.dst); break;
+      case "vector": if (i.v.from === "g" && i.reg) read(i.src); if (i.v.to === "g" && i.reg) write(i.dst); break;
       case "adx": read(i.dst); if (i.reg) read(i.src); write(i.dst); break;
       case "mul": read(0); if (i.reg) read(i.src); write(0); write(2); break;
       case "mulx": read(2); if (i.reg) read(i.src2); write(i.src); write(i.dst); break;
