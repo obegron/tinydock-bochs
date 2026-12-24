@@ -50,6 +50,15 @@ addToLibrary({
     }
     return handle;
   },
+  // Part of a file of the root filesystem, for fs_net.c: the bytes read, or -1.
+  // A host that has the files gives Module.tdReadFile(url, offset, target) and
+  // the emulator keeps no copy of them. count 0 asks if it can read this file.
+  td_host_read__deps: ['$UTF8ToString'],
+  td_host_read: function (url, offset, buf, count) {
+    if (!Module.tdReadFile) return -1;
+    buf >>>= 0;
+    return Module.tdReadFile(UTF8ToString(url), offset, HEAPU8.subarray(buf, buf + count));
+  },
   // Root filesystem URL (malloc'd, or 0) and readiness, for wasm.cc.
   td_rootfs_url__deps: ['$stringToNewUTF8'],
   td_rootfs_url: function () {

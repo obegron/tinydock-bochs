@@ -10,7 +10,7 @@ const { describe, V } = require("./vector.cjs");
 const LAYOUT = ["regs", "rip", "prevRip", "icount", "lastSync", "asyncEvent", "flagResult", "flagAux", "tlb",
   "alignMask", "userPl", "entries", "pool", "mode", "fsBase", "gsBase", "countdown", "stamps",
   "tlbSize", "tlbCount", "tlbPpf", "tlbHost", "tlbAccess", "instrSize", "entrySize", "entryCount",
-  "inserted", "countdownSize", "poolCount", "pageBias", "pageAddr", "xmm", "linkStamp", "jumps", "jumpCount", "crc"];
+  "inserted", "countdownSize", "poolCount", "pageBias", "pageAddr", "xmm", "linkStamp", "jumps", "jumpCount", "crc", "features"];
 
 // ---- WebAssembly encoding
 const I32 = 0x7f, I64 = 0x7e, V128 = 0x7b, VOID = 0x40;
@@ -404,7 +404,7 @@ class Jit {
     const reg = Array(16).fill(-1);
     const R = n => { if (!(n >= 0 && n < 16)) throw new Error("register " + n); if (reg[n] < 0) reg[n] = c.local(I64); return reg[n]; };
     let writesFlags = false, loops = false, memoryUsed = false;
-    for (const b of r.order) { if (b.header) loops = true; for (const i of b.code) { if (i.writes || i.k === "other") writesFlags = true; if (!["nop", "jcc", "jmp", "other", "lea", "zero"].includes(i.k) && (!i.reg || !MEMORY_KINDS.has(i.k))) memoryUsed = true; } }
+    for (const b of r.order) { if (b.header) loops = true; for (const i of b.code) { if (i.writes || i.k === "other") writesFlags = true; if (i.k === "calli" || !["nop", "jcc", "jmp", "other", "lea", "zero"].includes(i.k) && (!i.reg || !MEMORY_KINDS.has(i.k))) memoryUsed = true; } }
     const temp = type => c.local(type);
     // Halves of vector registers: number 2 * register + 1 for the upper one.
     // Only within straight code: at the other joints all of them are in memory.
@@ -559,18 +559,19 @@ class Jit {
       return c;
     };
     // address in ea -> entry in e; leaves i32: 1 when it is a plain hit
+    // V8 (14.6) loads a value twice when it is only used by one comparison, AND
+    // or OR of its own size, so none of the loads here is used that way: 5% of
+    // the time of a database job. An invalid entry has the address -1, which
+    // can be within the range below, but allows no access.
     const lookup = (size, write, aligned) => {
-      c.get(L.ea).op("wrap").i32(size - 1).op("i32add").i32(7).op("i32shr_u").i32((o.tlbCount - 1) * 32).op("i32and").tee(L.e);
-      c.load(8, o.tlb).get(L.ea).i64(-4096).op("i64and").op("i64eq");
-      c.get(L.e).load32(o.tlb + o.tlbAccess).get(L.access); if (write) c.i32(2).op("i32shl");
-      c.op("i32and").i32(0).op("i32ne").op("i32and");
-      if (write) { // no decoded code in the page
-        c.get(L.e).load(8, o.tlb + o.tlbPpf).i64(12).op("i64shr_u").op("wrap").i32(0xfffff).op("i32and").i32(2).op("i32shl").load32(o.stamps).op("i32eqz").op("i32and");
-      }
+      c.get(L.ea).op("wrap").i32(7).op("i32shr_u").i32((o.tlbCount - 1) * 32).op("i32and").tee(L.e);
+      c.load(8, o.tlb).get(L.ea).op("i64sub").i64(4096 - size).op("i64add").i64(4096 - size).op("i64le_u");
+      c.get(L.e).load(4, o.tlb + o.tlbAccess).get(L.access).op("extend_u").i64(write ? 2 : 0).op("i64shl").op("i64and").i64(0).op("i64ne").op("i32and");
+      if (write) c.get(L.e).load(8, o.tlb + o.tlbPpf).i64(12).op("i64shr_u").op("wrap").i32(0xfffff).op("i32and").i32(2).op("i32shl").load(4, o.stamps).op("i64eqz").op("i32and");
       if (aligned) c.get(L.ea).op("wrap").i32(size - 1).op("i32and").op("i32eqz").op("i32and");
       return c;
     };
-    const host = () => c.get(L.e).load32(o.tlb + o.tlbHost).get(L.ea).op("wrap").i32(4095).op("i32and").op("i32or");
+    const host = () => c.get(L.e).load(4, o.tlb + o.tlbHost).get(L.ea).i64(4095).op("i64and").op("i64or").op("wrap");
     const high = (i, n) => !i.ext && (n & 4) !== 0; // AH, CH, DH, BH
     const readReg = (i, n, size) => { // zero-extended i64
       if (size === 8) return c.get(R(n));
@@ -1284,7 +1285,7 @@ class Jit {
     const c = new Code(1), o = this.o, rip = c.local(I64), at = c.local(I32), next = c.local(I32);
     c.i32(o.rip).load(8).tee(rip).get(rip).i64(12).op("i64shr_u").op("i64xor").op("wrap").i32(o.jumpCount - 1).op("i32and").i32(4).op("i32shl").i32(o.jumps).op("i32add").set(at);
     this.proceed(c);
-    c.get(at).load(8).get(rip).i32(o.userPl).load8().op("extend_u").i64(62).op("i64shl").op("i64xor").op("i64eq").op("i32and");
+    c.get(at).load(8).get(rip).i32(o.userPl).load8().op("extend_u").i64(62).op("i64shl").op("i64xor").i32(o.mode).load32().op("extend_u").i64(50).op("i64shl").op("i64xor").op("i64eq").op("i32and");
     c.get(at).load32(8).i32(o.linkStamp).load32().op("i32eq").op("i32and");
     c.get(at).load32(12).set(next);
     this.go(c, next);

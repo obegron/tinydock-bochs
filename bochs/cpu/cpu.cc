@@ -708,6 +708,15 @@ void BX_CPU_C::prefetch(void)
     BX_CPU_THIS_PTR pAddrFetchPage = PPFOf(pAddr);
   }
 
+#if BX_SUPPORT_SMP == 0
+  Bit64u &at = td_code_at[bxPageWriteStampTable::hash(BX_CPU_THIS_PTR pAddrFetchPage)];
+  Bit64u entered = (((Bit64u) laddr >> 12) & BX_CONST64(0xfffffffff)) | (Bit64u) td_code_flushes << 36;
+  if (at != entered) {
+    if (at != 0 && (at ^ entered) >> 36 == 0) BX_CPU_THIS_PTR iCache.breakLinks();
+    at = entered;
+  }
+#endif
+
   if (fetchPtr) {
     BX_CPU_THIS_PTR eipFetchPtr = fetchPtr;
   }

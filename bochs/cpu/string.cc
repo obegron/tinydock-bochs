@@ -1474,17 +1474,29 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::STOSD32_YdEAX(bxInstruction_c *i)
 void BX_CPP_AttrRegparmN(1) BX_CPU_C::STOSD64_YdEAX(bxInstruction_c *i)
 {
   Bit64u rdi = RDI;
+  Bit32s increment = 0;
 
-  write_linear_dword(BX_SEG_REG_ES, rdi, EAX);
-
-  if (BX_CPU_THIS_PTR get_DF()) {
-    rdi -= 4;
+#if (BX_SUPPORT_REPEAT_SPEEDUPS) && (BX_DEBUGGER == 0)
+  // In a batch, as in STOSB64_YbAL.
+  if (i->repUsedL() && !BX_CPU_THIS_PTR get_DF() && !BX_CPU_THIS_PTR async_event)
+  {
+    Bit32u count = FastRepSTOSD(rdi, EAX, ECX);
+    if (count) {
+      BX_TICKN(count-1);
+      RCX -= (count-1);
+      increment = count * 4;
+    }
   }
-  else {
-    rdi += 4;
+
+  if (increment == 0)
+#endif
+  {
+    write_linear_dword(BX_SEG_REG_ES, rdi, EAX);
+
+    increment = BX_CPU_THIS_PTR get_DF() ? -4 : 4;
   }
 
-  RDI = rdi;
+  RDI = rdi + increment;
 }
 
 /* 64 bit opsize mode, 32 bit address size */
@@ -1509,17 +1521,29 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::STOSQ32_YqRAX(bxInstruction_c *i)
 void BX_CPP_AttrRegparmN(1) BX_CPU_C::STOSQ64_YqRAX(bxInstruction_c *i)
 {
   Bit64u rdi = RDI;
+  Bit32s increment = 0;
 
-  write_linear_qword(BX_SEG_REG_ES, rdi, RAX);
-
-  if (BX_CPU_THIS_PTR get_DF()) {
-    rdi -= 8;
+#if (BX_SUPPORT_REPEAT_SPEEDUPS) && (BX_DEBUGGER == 0)
+  // In a batch, as in STOSB64_YbAL.
+  if (i->repUsedL() && !BX_CPU_THIS_PTR get_DF() && !BX_CPU_THIS_PTR async_event)
+  {
+    Bit32u count = FastRepSTOSQ(rdi, RAX, ECX);
+    if (count) {
+      BX_TICKN(count-1);
+      RCX -= (count-1);
+      increment = count * 8;
+    }
   }
-  else {
-    rdi += 8;
+
+  if (increment == 0)
+#endif
+  {
+    write_linear_qword(BX_SEG_REG_ES, rdi, RAX);
+
+    increment = BX_CPU_THIS_PTR get_DF() ? -8 : 8;
   }
 
-  RDI = rdi;
+  RDI = rdi + increment;
 }
 
 #endif

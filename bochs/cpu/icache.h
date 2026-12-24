@@ -103,6 +103,16 @@ BX_CPP_INLINE void bxPageWriteStampTable::resetWriteStamps(void)
 
 extern bxPageWriteStampTable pageWriteStampTable;
 
+#if BX_SUPPORT_SMP == 0
+// Where each physical page with code was entered last. A link belongs to the
+// decoded code of a page, so with the page at two addresses it could lead on
+// from one to what follows the other.
+// The address without its low 12 bits in 36 bits, and a count of TLB flushes,
+// which break all links anyway.
+extern Bit64u td_code_at[1 << 20];
+extern Bit32u td_code_flushes;
+#endif
+
 // The WASM build can trade a larger direct-mapped index for fewer
 // collisions. handleSMC scans an aligned 4 KiB page of entries.
 #ifdef TD_ICACHE_ENTRIES

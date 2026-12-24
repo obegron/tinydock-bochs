@@ -103,8 +103,11 @@ Bit32u BX_CPU_C::FastRepMOVSB(bx_address laddrSrc, bx_address laddrDst, Bit64u b
 
   // If after all the restrictions, there is anything left to do...
   if (byteCount) {
-    // Transfer data directly using host addresses
-    for (unsigned j=0; j<byteCount; j++) {
+    // Transfer data directly using host addresses. When the destination starts
+    // inside the source, the copy repeats what it has just written.
+    if (byteCount >= 32 && (hostDst <= hostSrc || hostDst - hostSrc >= byteCount))
+      __builtin_memmove(hostAddrDst, hostAddrSrc, (size_t) byteCount);
+    else for (unsigned j=0; j<byteCount; j++) {
       * (Bit8u *) hostAddrDst = * (Bit8u *) hostAddrSrc;
       hostAddrDst++;
       hostAddrSrc++;
@@ -265,6 +268,33 @@ Bit32u BX_CPU_C::FastRepSTOSD(bx_address laddrDst, Bit32u val, Bit32u count)
       WriteHostDWordToLittleEndian((Bit32u*)hostAddrDst, val);
       hostAddrDst += 4;
     }
+  }
+
+  return count;
+}
+
+Bit32u BX_CPU_C::FastRepSTOSQ(bx_address laddrDst, Bit64u val, Bit32u count)
+{
+  Bit8u *hostAddrDst = v2h_write_byte(laddrDst, USER_PL);
+  // Check that native host access was not vetoed for that page
+  if (!hostAddrDst) return 0;
+
+  assert(! BX_CPU_THIS_PTR get_DF());
+
+  // See how many qwords can fit in the rest of this page.
+  Bit32u qwordsFitDst = (0x1000 - PAGE_OFFSET(laddrDst)) >> 3;
+
+  if (count > qwordsFitDst)
+    count = qwordsFitDst;
+  if (count > bx_pc_system.getNumCpuTicksLeftNextEvent())
+    count = bx_pc_system.getNumCpuTicksLeftNextEvent();
+
+  // Linux clears pages this way.
+  if (val == (val & 0xff) * BX_CONST64(0x0101010101010101))
+    memset(hostAddrDst, (int) (val & 0xff), count * 8);
+  else for (unsigned j=0; j<count; j++) {
+    WriteHostQWordToLittleEndian((Bit64u*)hostAddrDst, val);
+    hostAddrDst += 8;
   }
 
   return count;

@@ -30,7 +30,11 @@ SHELL = @SHELL@
 CC       = @CC@
 CFLAGS   = @CFLAGS@ @GUI_CFLAGS@
 CXX      = @CXX@
-CXXFLAGS = @CXXFLAGS@ @GUI_CXXFLAGS@
+# Clang 21 for WebAssembly turns a call in the last place into a jump, even when
+# it passes a structure by value: the copy is on the stack that was just given
+# back. FPREM gave NaN for 0 % 60. The jumps between handlers are musttail and
+# stay. tinydock/tests/tail-calls.sh finds such calls elsewhere.
+CXXFLAGS = @CXXFLAGS@ @GUI_CXXFLAGS@ -fno-optimize-sibling-calls
 
 #CFLAGS  = -Wall -Wstrict-prototypes -fomit-frame-pointer -fno-strict-aliasing -pipe -fno-strength-reduce -mpreferred-stack-boundary=2 -DCPU=686 -march=i686
 

@@ -65,8 +65,20 @@ interpreter's own handlers.
   `--jit='{"eager":0,"threshold":1,"limit":1,"delay":20,"share":0}'` (late
   results, much freed) and `--jit='{"eager":1,"links":300}'`. Then use
   containers on a bridge network: those checks missed a bug in it once.
-- A new instruction needs a case in the random sequences of `cpucheck.c`. Plant a
-  bug in its translation to see that they find it: several were missed before.
+- A new instruction needs a case in the random sequences of `tests/cpucheck.c`
+  and in `tests/jit-loops.cjs`. Plant a bug in its translation to see that they
+  find it: several were missed before.
+- `node tinydock/tests/jit-loops.cjs SEED COUNT` translates random programs with
+  loops and compares them with a model, without a VM; 4,000 take 11 s. The C
+  programs in `tests/` run in a guest: `stale.c` for code that changes, `alias.c`
+  for one code page at two addresses, `blocks.c` for REP MOVS and REP STOS.
+- `tests/x87.c` compares all x87 instructions with a real CPU. The other checks do
+  not cover them, and `0 % 60` was NaN in JavaScript up to v0.11.0: the compiler
+  turned a call into a jump that it must not. `tests/tail-calls.sh` finds such
+  calls. Run it after an update of Emscripten.
+- `tests/simd-float.c` does the same for floating point in SSE, AVX, F16C and FMA.
+  DPPS, DPPD and VDPPS differ from an AMD Zen 3 in which of several NaNs they
+  return; everything else is the same.
 
 Several VMs in one process can share translated code (`store.cjs`). The main
 thread keeps a store, and each VM gets a port to it:
@@ -101,6 +113,10 @@ guest memory or allocates from inside the callback.
 Clearing stale data lets existing zero-frame handling skip more writes
 on restore. The snapshot still contains all live guest data and may
 contain secrets. The hook is optional and requires no format change.
+
+It also empties the table of decoded code, which a restored VM decodes
+again anyway: its first command takes about 10 ms longer. The snapshot of
+a PostgreSQL VM has about 100 MB less to load.
 
 Run the allocator test on an unpacked build with
 `node tinydock/test-snapshot.cjs tinydock/out`.
@@ -284,9 +300,23 @@ answers it empty first, as TinyEMU would have. Held reads live in WASM memory,
 so a snapshot taken during the agent's long poll answers it after restore.
 Pollers written for JSLinux work unchanged: their first read now returns the
 reply.
-File data stays in wasm memory. `Module.tdRootfsReady()` fires once `head`
+By default, file data stays in wasm memory. `Module.tdRootfsReady()` fires once `head`
 and the file list are loaded. Without a URL, the host directory mounted at
 `/rootfs` is served on tag `wasi0` (ktock's backend, host uid/gid).
+
+Files that the guest has not changed need not be in wasm memory. The host
+can serve reads from them directly:
+
+    Module.tdReadFile = (url, offset, target) => bytes // or -1
+
+`url` is `files/<16 hex digits>` under `tdRootfsUrl`, and `target` a part of the
+heap that is valid only during the call. An empty `target` asks whether the
+host can read this file: 0 for yes, -1 to load it by XMLHttpRequest as
+before. A read that fails or ends too early is an I/O error in the guest.
+A file is loaded completely when the guest writes to it. A snapshot holds
+only changed files, so a restored VM needs the function too. In a VM where
+Docker has just started, this takes 274 instead of 504 MB of memory, both
+changes together. Reading ahead made the start slower.
 
 ## Network
 

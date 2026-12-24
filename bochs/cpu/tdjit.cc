@@ -43,8 +43,12 @@ static bool sameCode(const TdRegion *r, const Bit8u *page)
   }
 }
 
-static void attach(TdRegion *r, bxICacheEntry_c *entry)
+static bool attach(TdRegion *r, bxICacheEntry_c *entry)
 {
+  // Not in place of a handler that raises an exception for the current mode:
+  // ungroupInstruction() would not know that later.
+  BxExecutePtr_tR first = entry->i->execute1;
+  if (first == &BX_CPU_C::BxNoSSE || first == &BX_CPU_C::BxNoAVX) return false;
   // Outside of its group: how far that reaches differs each time it is decoded.
   ungroupInstruction(entry->i);
   entry->i->execute1 = r->function;
@@ -54,6 +58,7 @@ static void attach(TdRegion *r, bxICacheEntry_c *entry)
   if (PPFOf(entry->pAddr) == BX_CPU_THIS_PTR pAddrStackPage) BX_CPU_THIS_PTR invalidate_stack_cache();
 #endif
   r->attached++;
+  return true;
 }
 
 // For tests: translate every trace when it is decoded. 1: user code, 2: all.
@@ -132,7 +137,8 @@ EMSCRIPTEN_KEEPALIVE void td_jit_dispatch(bxInstruction_c *i)
   Bit32u delta = (Bit32u) (BX_CPU_THIS_PTR icount - BX_CPU_THIS_PTR icount_last_sync);
   if (delta >= bx_pc_system.getNumCpuTicksLeftNextEvent()) return;
   Bit32u stamp = BX_CPU_THIS_PTR iCache.traceLinkTimeStamp;
-  Bit64u tag = RIP ^ ((Bit64u) USER_PL << 62); // RIP is canonical
+  // RIP is canonical. The mode can change without a flush: CR0.TS.
+  Bit64u tag = RIP ^ ((Bit64u) USER_PL << 62) ^ ((Bit64u) BX_CPU_THIS_PTR fetchModeMask << 50);
   auto &jump = jumps[(RIP ^ (RIP >> 12)) & 4095];
   if (jump.tag == tag && jump.stamp == stamp && jump.next) {
     i = jump.next;
@@ -237,8 +243,7 @@ EMSCRIPTEN_KEEPALIVE int td_jit_add(double pAddr, Bit32u mode, Bit32u mask, Bit3
   bxICacheEntry_c *entry = BX_CPU_THIS_PTR iCache.find_entry(r->pAddr, mode);
   if (! td_jit_enabled || ! entry) return 0;
   if (! sameCode(r, BX_MEM(0)->getHostMemAddr(BX_CPU(0), (bx_phy_address) (r->pAddr & ~(Bit64u) 0xfff), BX_READ))) return 0;
-  attach(r, entry);
-  return 1;
+  return attach(r, entry);
 }
 // Stands in the table for a function that was freed. i started its region.
 EMSCRIPTEN_KEEPALIVE void td_jit_pending(bxInstruction_c *i)
@@ -312,6 +317,10 @@ EMSCRIPTEN_KEEPALIVE Bit32u *td_jit_layout(void)
   AT(eipPageBias); AT(pAddrFetchPage); AT(vmm[0]); AT(iCache.traceLinkTimeStamp);
   t[n++] = (Bit32u) (void *) &jumps[0]; t[n++] = sizeof(jumps) / sizeof(jumps[0]);
   t[n++] = (Bit32u) td_crc32c_tables();
+  // The CPU model decides how some bytes are decoded.
+  Bit32u features = 0;
+  for (Bit32u bits : cpu->ia_extensions_bitmask) features = (features ^ bits) * 0x01000193;
+  t[n++] = features;
   return t;
 }
 }
