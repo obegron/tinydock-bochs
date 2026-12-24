@@ -39,6 +39,9 @@ class Code {
   tee(l) { this.b.push(0x22); uleb(this.b, l); return this; }
   i32(n) { this.b.push(0x41); sleb(this.b, n | 0); return this; }
   i64(n) { this.b.push(0x42); sleb(this.b, BigInt.asIntN(64, BigInt(n))); return this; }
+  // A place in the memory of the module: a constant, or for a module that VMs
+  // share the import "b" and an addition. That makes everything 2 to 4% slower.
+  own(at) { if (this.memory) return this.i32(this.memory + at); this.b.push(0x23, 0); return this.i32(at).op("i32add"); }
   load(size, offset = 0) { this.b.push(LOAD[size], ALIGN[size]); uleb(this.b, offset); return this; }
   store(size, offset = 0) { this.b.push(STORE[size], ALIGN[size]); uleb(this.b, offset); return this; }
   load32(offset = 0) { this.b.push(0x28, 2); uleb(this.b, offset); return this; }
@@ -93,6 +96,7 @@ function buildModule(functions, shared) {
     ...section(2, vector([
       [...text("e"), ...text("m"), 2, 1, 0, ...[0x80, 0x80, 4]].flat(),
       [...text("e"), ...text("t"), 1, 0x70, 0, 0],
+      [...text("e"), ...text("b"), 3, I32, 0],
       [...text("e"), ...text("link"), 0, T_HANDLER],
       [...text("e"), ...text("read"), 0, T_READ],
       [...text("e"), ...text("dispatch"), 0, T_HANDLER]])),
@@ -188,7 +192,9 @@ const COUNTERS = ["entries", "instructions", "steps", "slowReads", "exitLink", "
 
 class Jit {
   // env: o (addresses in the emulator, see environment()) and names of opcodes.
-  // block: memory for one module: a mark that it was used, then copies.
+  // Each module has memory of its own: a mark that it was used, then copies. block: its
+  // address, or 0 if other VMs can get the module: then it is an import. next:
+  // the first free place in it.
   constructor(env, { maxInstructions = 400, skip = [] } = {}) {
     this.skip = new Set(skip);
     this.o = env.o; this.names = env.names; this.counters = env.o.counters;
@@ -216,8 +222,18 @@ class Jit {
   copy(i) {
     if (this.next + 64 > this.end) throw new Error("no memory for copies");
     const at = this.next; this.next += 64;
-    this.fills.push([at, i.at]);
+    this.fills.push([at, i]);
     return at;
+  }
+  // What a copy is made from. Nothing of this VM may stay in it: not the number of
+  // a region that starts here, and no link to decoded code. Links go in the place
+  // of second(i) and of the second immediate (see setNextTrace() in instr.h);
+  // jumps to an address in a register or in memory have none, but a second(i).
+  original(i) {
+    const size = this.o.instrSize, bytes = new Uint8Array(size), v = new DataView(bytes.buffer);
+    bytes.set(new Uint8Array(this.dv.buffer, i.at, size)); v.setUint32(HANDLER, this.handler(i), true);
+    if (/^(J|CALL|LOOP)(?!.*_E)/.test(i.name) || i.linked) { v.setUint32(NEXT, 0, true); v.setUint32(LINK_STAMP, 0, true); }
+    return bytes;
   }
   second(i) { return this.dv.getUint32(i.at + 4, true); } // what a handler that loads the operand goes on with
   handler(i) { return this.dv.getUint32(this.handlers + (i.at - this.instructions) / this.o.instrSize * 4, true); }
@@ -383,7 +399,7 @@ class Jit {
     const r = this.discover(pAddr, mode);
     if (!r) return null;
     this.analyse(r); this.flagsDead(r); this.placeRegisters(r);
-    const c = new Code(1), o = this.o;
+    const c = new Code(1), o = this.o; c.memory = this.block;
     const L = { base: c.local(I64), n: c.local(I32), limit: c.local(I32), access: c.local(I32), fr: c.local(I64), fa: c.local(I64), ea: c.local(I64), t: c.local(I64), e: c.local(I32) };
     const reg = Array(16).fill(-1);
     const R = n => { if (!(n >= 0 && n < 16)) throw new Error("register " + n); if (reg[n] < 0) reg[n] = c.local(I64); return reg[n]; };
@@ -508,13 +524,13 @@ class Jit {
     // Leave at an instruction boundary: rip leaves the next RIP.
     const leaveTo = (rip, how, link) => {
       spill(); setRip(rip); setPrevious(rip); count(); counted(how);
-      if (link) c.i32(copyOf(link)).returnCall(LINK); else if (how === "exitHandler") c.i32(0).returnCall(JUMP); else c.op("return");
+      if (link) { link.linked = true; c.own(copyOf(link)).returnCall(LINK); } else if (how === "exitHandler") c.i32(0).returnCall(JUMP); else c.op("return");
     };
     // The interpreter's handler runs instruction i and what follows.
     const handOver = i => {
       spill(); counted("exitHandler"); setRip(ripAt(i.end)); setPrevious(ripAt(i.offset)); count();
       const copy = copyOf(i);
-      c.i32(copy).i32(this.handler(i)).returnCallIndirect(T_HANDLER);
+      c.own(copy).i32(this.handler(i)).returnCallIndirect(T_HANDLER);
     };
     const limit = () => { if (loops) c.i32(o.countdown).load32().i32(o.icount).load32().i32(o.lastSync).load32().op("i32sub").op("i32sub").set(L.limit); };
     // Run the interpreter's handler of instruction i, and go on after it.
@@ -524,7 +540,7 @@ class Jit {
       counted("steps"); if (this.counters) { const at = o.stepsOf + i.op * 8; c.i32(at).i32(at).load(8).i64(1).op("i64add").store(8); }
       counted("instructions", () => pending().i32(1).op("i32add").op("extend_s"));
       const copy = copyOf(i);
-      ripAt(i.offset)(); ripAt(i.end)(); pending().i32(copy).i32(this.handler(i)).call(STEP).if(false).op("return").end();
+      ripAt(i.offset)(); ripAt(i.end)(); pending().own(copy).i32(this.handler(i)).call(STEP).if(false).op("return").end();
       limit();
     };
 
@@ -785,7 +801,7 @@ class Jit {
         const sources = [i.dst, i.src, i.src2, i.src3 & 15, 0];
         const store = () => { for (const h of vdirty) if (sources.includes(h >> 1)) { c.i32(vplace(h)).get(H(h)).vstore(); vdirty.delete(h); } };
         const run = f => {
-          c.i32(copyOf(i)).i32(f).callIndirect(T_HANDLER);
+          c.own(copyOf(i)).i32(f).callIndirect(T_HANDLER);
           c.get(L.n).i32(1).op("i32sub").set(L.n); live = true;
           if (loops) c.get(L.limit).i32(1).op("i32sub").set(L.limit);
           for (const h of [2 * i.dst, 2 * i.dst + 1]) { vhave.delete(h); vdirty.delete(h); }
@@ -1111,7 +1127,7 @@ class Jit {
       c.i32(1).i32(o.userPl).b.push(0x2d, 0); uleb(c.b, 0); c.op("i32shl").set(L.access);
     }
     counted("entries");
-    c.i32(this.block).i32(1).store32();
+    c.own(0).i32(1).store32();
     c.i32(o.rip).load(8).i64(first.end).op("i64sub").set(L.base);
     limit();
     if (start.header) {
@@ -1125,7 +1141,7 @@ class Jit {
   // Leave to the interpreter: the usual handler, alone.
   fallback(c, first) {
     const o = this.o;
-    c.i32(first.copy).i32(this.handler(first)).returnCallIndirect(T_HANDLER);
+    c.own(first.copy).i32(this.handler(first)).returnCallIndirect(T_HANDLER);
   }
 
   // Registers that our code for an instruction needs in locals, and changes.

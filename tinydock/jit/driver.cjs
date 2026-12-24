@@ -13,6 +13,7 @@ const { Worker } = require("node:worker_threads");
 const { environment, COUNTERS } = require("./jit.cjs");
 const fs = require("node:fs"), os = require("node:os");
 const { Translator, setFlags } = require("./translate.cjs");
+const { Store, Shared, sameCode } = require("./store.cjs");
 const MB = 1 << 20, KEYS = 200000;
 // A place in the code as one number: the physical address, and above it the mode
 // (see TD_JIT_HIGH in tdjit.cc). Memory above 3 GB is above 4 GB for the guest.
@@ -25,6 +26,8 @@ const SPACE = 2 ** 40, addressOf = key => key % SPACE, modeOf = key => Math.floo
 // share of a core, after settle measurements of 50 ms of work each, and when no
 // more CPUs are busy than there are real cores (idle: this many times that), or
 // than 3/4 of the CPUs if these share no cores. See measure().
+// port: to a store that VMs of this process share, see store.cjs. What another VM
+// translated is used at the first sample, also when the computer is full.
 // For tests: thread: false translates between slices, eager translates code
 // when it is decoded (1: of programs, 2: all), delay lets results arrive this
 // many ms late, and links is the number of TLB flushes after which to start over.
@@ -63,7 +66,7 @@ class Cpus {
 class Driver {
   constructor(M, options) {
     this.M = M; this.memory = M.wasmMemory; this.table = M.wasmTable;
-    const { log, ...rest } = this.options = { ...DEFAULTS, ...options };
+    const { log, port, ...rest } = this.options = { ...DEFAULTS, ...options, shared: !!options?.port };
     this.log = log; this.settings = rest; // what the helper thread gets
     this.env = environment(M, rest);
     this.imports = { e: { m: this.memory, t: this.table, link: M._td_jit_link, read: M._td_jit_read, dispatch: M._td_jit_dispatch } };
@@ -72,13 +75,15 @@ class Driver {
     this.counts = new Map(); this.regions = new Map(); this.asked = new Set();
     this.samples = M._td_jit_samples() >>> 0;
     this.base = this.env.o.base = this.table.length; // the first place in the table for regions
+    // with all that a translation depends on, besides the code and its mode
+    if (port) this.shared = new Shared(port, JSON.stringify([this.env.o, this.env.names.length, rest.maxInstructions, rest.skip]));
     this.modules = new Set(); this.total = 0; this.epoch = 0; this.aged = 0;
     this.waiting = new Map(); this.id = 0;  // requested modules and their memory
     this.busy = this.used = this.share = this.measured = 0; this.crowded = true; // see measure()
     this.cpus = new Cpus(); this.checked = performance.now(); this.load = undefined;
     this.places = []; this.retired = [];    // free places in the table, and those that old decoded code can still name
     this.faded = performance.now();
-    this.stats = { regions: 0, modules: 0, bytes: 0, generateMs: 0, compileMs: 0, guestInstructions: 0, blocks: 0, stepped: 0, rejected: 0, stale: 0, freed: 0, changed: 0, postponed: 0, restarts: 0, errors: 0 };
+    this.stats = { regions: 0, modules: 0, bytes: 0, generateMs: 0, compileMs: 0, guestInstructions: 0, blocks: 0, stepped: 0, rejected: 0, stale: 0, freed: 0, changed: 0, shared: 0, postponed: 0, restarts: 0, errors: 0 };
     M.tdJitTranslate = (low, high) => {
       if (this.inside || !this.on) return;
       this.inside = true; this.request([low + high * 2 ** 32], true); this.inside = false;
@@ -114,7 +119,8 @@ class Driver {
     this.busy += performance.now() - begin; this.used += threadCpu() - cpu;
     if (this.busy > 50) this.measure();
     if (n && this.on && !this.failed) {
-      if (this.crowded) this.stats.postponed += n; else this.choose(n);
+      if (!this.crowded) this.choose(n);
+      else { this.stats.postponed += n; if (this.shared?.places.size) this.choose(n); }
     }
     if (this.stamp() > this.options.links) this.restart();
     return result;
@@ -143,7 +149,9 @@ class Driver {
     for (let i = 0; i < n; i++) {
       const key = s[2 * i] + s[2 * i + 1] * 2 ** 32, c = (this.counts.get(key) ?? 0) + 1;
       this.counts.set(key, c);
-      if (c < this.options.threshold || this.asked.has(key)) continue;
+      // at samples 1, 2, 4 and so on: another VM can have other code there
+      if (this.shared?.has(key) && !(c & (c - 1)) && !this.regions.has(key) && this.adopt(key)) continue;
+      if (this.crowded || c < this.options.threshold || this.asked.has(key)) continue;
       if (!this.regions.has(key)) hot.push(key);
       else { this.counts.delete(key); if (this.changed(key)) { hot.push(key); this.stats.changed++; } }
     }
@@ -167,11 +175,31 @@ class Driver {
     if (Number(v.getBigUint64(e, true)) !== pAddr) return false;
     return v.getUint32(v.getUint32(e + 16, true), true) < this.base; // its handler
   }
+  // Use what another VM translated, if the code is the same: this region, and
+  // the others of its module that fit. The rest would only be in the way.
+  adopt(key) {
+    const { M } = this, page = this.page(key), e = page && this.shared.find(key, page);
+    const block = e && M._malloc(e.used) >>> 0;
+    if (!block) return false;
+    new DataView(this.memory.buffer).setBigUint64(block, 1n, true);
+    this.enter(e, block, r => {
+      if (this.regions.has(r.key)) return false;
+      const page = this.page(r.key);
+      return page && sameCode(r.bytes, page);
+    });
+    this.shared.used(e);
+    return true;
+  }
+  // The guest's page with this place, if the code there is decoded. Until the next collect.
+  page(key) {
+    const p = this.M._td_jit_collect(addressOf(key), modeOf(key), 1) >>> 0;
+    return p ? new Uint8Array(this.memory.buffer, p + new Uint32Array(this.memory.buffer, p, 1)[0] - 4096, 4096) : undefined;
+  }
   request(keys, here) {
     const { M } = this, requests = [];
     let instructions = 0;
     for (const key of keys) {
-      if (this.asked.has(key)) continue;
+      if (this.asked.has(key) || here && this.shared?.has(key) && this.adopt(key)) continue;
       const pAddr = addressOf(key), mode = modeOf(key), p = M._td_jit_collect(pAddr, mode, this.options.maxInstructions) >>> 0;
       if (!p) { this.reject(key); continue; }
       const head = new Uint32Array(this.memory.buffer, p, 3);
@@ -200,30 +228,43 @@ class Driver {
     return this.places.pop() ?? this.table.grow(1);
   }
   install(m) {
-    const { M, stats } = this, block = this.waiting.get(m.id);
+    const block = this.waiting.get(m.id);
     if (!this.waiting.delete(m.id)) return; // dropped since
     m.errors.forEach(e => this.error(e));
     for (const key of m.rejected) this.reject(key);
+    this.stats.generateMs += m.generateMs ?? 0; this.stats.compileMs += m.compileMs ?? 0;
+    this.enter(m, block);
+    if (this.shared && m.regions.length) this.shared.add({ module: m.module, regions: m.regions, size: m.size, used: m.used });
+  }
+  // Put a module to work. block: its memory in the emulator. fits: which regions
+  // to take, for a module of another VM.
+  enter(m, block, fits) {
+    const { M, stats } = this;
     let instance;
-    if (m.regions.length) try { instance = new WebAssembly.Instance(m.module, this.imports); }
+    if (m.regions.length) try { instance = new WebAssembly.Instance(m.module, { e: { ...this.imports.e, b: block } }); }
     catch (e) { this.error(e); for (const r of m.regions) this.reject(r.key); }
     if (!instance) { M._free(block); return; }
-    M._td_jit_shrink(block, m.used); // to a smaller size: it stays in its place
+    if (!fits) M._td_jit_shrink(block, m.used); // to a smaller size: it stays in its place
     const module = { size: m.size, block, epoch: this.epoch, regions: [] };
     m.regions.forEach((r, n) => {
+      if (fits && !fits(r)) return;
       const p = M._malloc(r.bytes.length) >>> 0, f = p && M._malloc(r.fills.length || 1) >>> 0;
       if (!f) { M._free(p); this.reject(r.key); return; }
       const place = this.place(), heap = new Uint8Array(this.memory.buffer);
       this.asked.delete(r.key); this.regions.set(r.key, (this.regions.get(r.key) ?? 0) + 1);
       this.table.set(place, instance.exports["f" + n]);
       heap.set(r.bytes, p); heap.set(r.fills, f);
+      const v = new DataView(this.memory.buffer), each = 4 + this.env.o.instrSize;
+      for (let at = f; at < f + r.fills.length; at += each) v.setUint32(at, block + v.getUint32(at, true), true);
       M._td_jit_fill(f, r.copies); M._free(f);
       if (!M._td_jit_add(r.pAddr, r.mode, r.mask, place, p)) stats.stale++;
       module.regions.push([r.key, place]);
-      stats.regions++; stats.blocks += r.blocks; stats.guestInstructions += r.instructions; stats.stepped += r.stepped;
+      stats.regions++; if (fits) stats.shared++; stats.blocks += r.blocks; stats.guestInstructions += r.instructions; stats.stepped += r.stepped;
     });
-    this.modules.add(module); this.total += m.size;
-    stats.modules++; stats.bytes += m.size; stats.generateMs += m.generateMs; stats.compileMs += m.compileMs;
+    // A module can come more than once, for other regions of it. V8 has it once.
+    if (fits) module.size = Math.ceil(m.size * module.regions.length / m.regions.length);
+    this.modules.add(module); this.total += module.size;
+    stats.modules++; stats.bytes += module.size;
     this.limit();
   }
   // Which modules ran since the last look?
@@ -283,6 +324,8 @@ class Driver {
     return { ...this.stats, kept: this.total, table: this.table.length - this.base, icount: Number(v.getBigUint64(icount, true)), waiting: this.waiting.size, ...counts };
   }
 }
+// For the main thread of a process with several VMs, see store.cjs.
+exports.store = options => new Store(options);
 exports.start = (M, options) => {
   if (!M._td_jit_restart) throw new Error("This emulator was built without the JIT");
   return new Driver(M, options);

@@ -6,19 +6,19 @@ const { Jit, buildModule } = require("./jit.cjs");
 
 class Translator {
   constructor(env, options) { this.jit = new Jit(env, options); this.options = options; }
-  // One module. requests: { key, pAddr, mode, data }. block and size: memory in
-  // the emulator for the used mark (8 bytes) and copies of instructions.
+  // One module. requests: { key, pAddr, mode, data }. block and size: its memory in
+  // the emulator, for the used mark (8 bytes) and copies of instructions.
   translate({ id, requests, block, size }) {
     const jit = this.jit, made = [], out = { id, regions: [], rejected: [], errors: [], used: 0 };
     let t = performance.now();
-    jit.block = block; jit.next = block + 8; jit.end = block + size;
+    jit.block = this.options.shared ? 0 : block; jit.next = 8; jit.end = size;
     for (const { key, pAddr, mode, data } of requests) {
       let r; const next = jit.next; jit.stepped = 0;
       try { jit.load(data); r = jit.generate(pAddr, mode); } catch (e) { out.errors.push(e.stack); }
       if (!r) { out.rejected.push(key); jit.next = next; continue; }
       made.push(r.code); out.regions.push(this.describe(key, pAddr, r, data));
     }
-    out.used = jit.next - block;
+    out.used = jit.next;
     if (made.length) {
       const bytes = buildModule(made, jit.shared()); out.size = bytes.length;
       out.generateMs = performance.now() - t; t = performance.now();
@@ -28,20 +28,22 @@ class Translator {
     }
     return out;
   }
+  // With a store, the VMs share these.
+  array(n) { return new Uint8Array(this.options.shared ? new SharedArrayBuffer(n) : n); }
   // What the emulator has to know: code bytes as in TdRegion, and the copies to fill.
   describe(key, pAddr, r, data) {
     const jit = this.jit, page = new Uint8Array(data, jit.page, 4096);
     const code = r.order.flatMap(b => b.code).sort((a, b) => a.offset - b.offset), ranges = [];
     for (const i of code) { const l = ranges.at(-1); if (l && i.offset <= l[1]) l[1] = Math.max(l[1], i.end); else ranges.push([i.offset, i.end]); }
-    const bytes = new Uint8Array(ranges.reduce((s, [a, b]) => s + 4 + b - a, 4));
+    const bytes = this.array(ranges.reduce((s, [a, b]) => s + 4 + b - a, 4));
     let at = 0, mask = 0;
     for (const [a, b] of ranges) {
       bytes[at++] = a & 255; bytes[at++] = a >> 8; bytes[at++] = (b - a) & 255; bytes[at++] = (b - a) >> 8;
       bytes.set(page.subarray(a, b), at); at += b - a;
       for (let l = a >> 7; l <= (b - 1) >> 7; l++) mask |= 1 << l;
     }
-    const size = jit.o.instrSize, fills = new Uint8Array(jit.fills.length * (4 + size)), v = new DataView(fills.buffer);
-    jit.fills.forEach(([to, from], n) => { v.setUint32(n * (4 + size), to, true); fills.set(new Uint8Array(data, from, size), n * (4 + size) + 4); });
+    const size = jit.o.instrSize, fills = this.array(jit.fills.length * (4 + size)), v = new DataView(fills.buffer);
+    jit.fills.forEach(([to, from], n) => { v.setUint32(n * (4 + size), to, true); fills.set(jit.original(from), n * (4 + size) + 4); });
     return { key, pAddr, mode: r.mode, mask, bytes, fills, copies: jit.fills.length, blocks: r.order.length, instructions: code.length, stepped: jit.stepped };
   }
 }
