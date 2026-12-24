@@ -399,6 +399,9 @@ void BX_CPU_C::TLB_flush(void)
 
   // break all links bewteen traces
   BX_CPU_THIS_PTR iCache.breakLinks();
+#if BX_SUPPORT_SMP == 0
+  td_code_flushes++;
+#endif
 }
 
 #if BX_CPU_LEVEL >= 6
@@ -420,6 +423,9 @@ void BX_CPU_C::TLB_flushNonGlobal(void)
 
   // break all links bewteen traces
   BX_CPU_THIS_PTR iCache.breakLinks();
+#if BX_SUPPORT_SMP == 0
+  td_code_flushes++;
+#endif
 }
 #endif
 
@@ -440,6 +446,9 @@ void BX_CPU_C::TLB_invlpg(bx_address laddr)
 
   // break all links bewteen traces
   BX_CPU_THIS_PTR iCache.breakLinks();
+#if BX_SUPPORT_SMP == 0
+  td_code_flushes++;
+#endif
 }
 
 void BX_CPP_AttrRegparmN(1) BX_CPU_C::INVLPG(bxInstruction_c* i)

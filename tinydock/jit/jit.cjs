@@ -10,7 +10,7 @@ const { describe, V } = require("./vector.cjs");
 const LAYOUT = ["regs", "rip", "prevRip", "icount", "lastSync", "asyncEvent", "flagResult", "flagAux", "tlb",
   "alignMask", "userPl", "entries", "pool", "mode", "fsBase", "gsBase", "countdown", "stamps",
   "tlbSize", "tlbCount", "tlbPpf", "tlbHost", "tlbAccess", "instrSize", "entrySize", "entryCount",
-  "inserted", "countdownSize", "poolCount", "pageBias", "pageAddr", "xmm", "linkStamp", "jumps", "jumpCount", "crc"];
+  "inserted", "countdownSize", "poolCount", "pageBias", "pageAddr", "xmm", "linkStamp", "jumps", "jumpCount", "crc", "features"];
 
 // ---- WebAssembly encoding
 const I32 = 0x7f, I64 = 0x7e, V128 = 0x7b, VOID = 0x40;
@@ -404,7 +404,7 @@ class Jit {
     const reg = Array(16).fill(-1);
     const R = n => { if (!(n >= 0 && n < 16)) throw new Error("register " + n); if (reg[n] < 0) reg[n] = c.local(I64); return reg[n]; };
     let writesFlags = false, loops = false, memoryUsed = false;
-    for (const b of r.order) { if (b.header) loops = true; for (const i of b.code) { if (i.writes || i.k === "other") writesFlags = true; if (!["nop", "jcc", "jmp", "other", "lea", "zero"].includes(i.k) && (!i.reg || !MEMORY_KINDS.has(i.k))) memoryUsed = true; } }
+    for (const b of r.order) { if (b.header) loops = true; for (const i of b.code) { if (i.writes || i.k === "other") writesFlags = true; if (i.k === "calli" || !["nop", "jcc", "jmp", "other", "lea", "zero"].includes(i.k) && (!i.reg || !MEMORY_KINDS.has(i.k))) memoryUsed = true; } }
     const temp = type => c.local(type);
     // Halves of vector registers: number 2 * register + 1 for the upper one.
     // Only within straight code: at the other joints all of them are in memory.
@@ -1284,7 +1284,7 @@ class Jit {
     const c = new Code(1), o = this.o, rip = c.local(I64), at = c.local(I32), next = c.local(I32);
     c.i32(o.rip).load(8).tee(rip).get(rip).i64(12).op("i64shr_u").op("i64xor").op("wrap").i32(o.jumpCount - 1).op("i32and").i32(4).op("i32shl").i32(o.jumps).op("i32add").set(at);
     this.proceed(c);
-    c.get(at).load(8).get(rip).i32(o.userPl).load8().op("extend_u").i64(62).op("i64shl").op("i64xor").op("i64eq").op("i32and");
+    c.get(at).load(8).get(rip).i32(o.userPl).load8().op("extend_u").i64(62).op("i64shl").op("i64xor").i32(o.mode).load32().op("extend_u").i64(50).op("i64shl").op("i64xor").op("i64eq").op("i32and");
     c.get(at).load32(8).i32(o.linkStamp).load32().op("i32eq").op("i32and");
     c.get(at).load32(12).set(next);
     this.go(c, next);

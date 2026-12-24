@@ -34,6 +34,10 @@
 #include "decoder/ia_opcodes.h"
 
 bxPageWriteStampTable pageWriteStampTable;
+#if BX_SUPPORT_SMP == 0
+Bit64u td_code_at[1 << 20];
+Bit32u td_code_flushes;
+#endif
 
 extern int fetchDecode32(const Bit8u *fetchPtr, bool is_32, bxInstruction_c *i, unsigned remainingInPage);
 #if BX_SUPPORT_X86_64

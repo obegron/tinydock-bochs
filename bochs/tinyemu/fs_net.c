@@ -1243,14 +1243,14 @@ static int fs_read(FSDevice *fs, FSFile *f, uint64_t offset,
 static int fs_truncate(FSDevice *fs1, FSINode *n, uint64_t size)
 {
     FSDeviceMem *fs = (FSDeviceMem *)fs1;
-    intptr_t diff, diff_blocks;
+    int64_t diff, diff_blocks;
     size_t new_allocated_size;
     
     if (n->type != FT_REG)
         return -P9_EINVAL;
-    if (size > UINTPTR_MAX)
+    if (size > INTPTR_MAX) /* the buffer is one piece of memory */
         return -P9_ENOSPC;
-    diff = size - n->u.reg.size;
+    diff = (int64_t)size - (int64_t)n->u.reg.size;
     if (diff == 0)
         return 0;
     diff_blocks = to_blocks(fs, size) - to_blocks(fs, n->u.reg.size);
@@ -1758,6 +1758,8 @@ static int fs_net_set_url(FSDevice *fs1, FSINode *n,
         n->u.reg.fbuf.allocated_size != 0)
         return -P9_EIO;
         
+    if (size > UINTPTR_MAX)
+        return -P9_ENOSPC;
     if (size > 0) {
         n->u.reg.state = REG_STATE_UNLOADED;
         n->u.reg.base_url = bu;
