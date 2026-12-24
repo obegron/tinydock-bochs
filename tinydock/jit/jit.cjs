@@ -559,18 +559,19 @@ class Jit {
       return c;
     };
     // address in ea -> entry in e; leaves i32: 1 when it is a plain hit
+    // V8 (14.6) loads a value twice when it is only used by one comparison, AND
+    // or OR of its own size, so none of the loads here is used that way: 5% of
+    // the time of a database job. An invalid entry has the address -1, which
+    // can be within the range below, but allows no access.
     const lookup = (size, write, aligned) => {
-      c.get(L.ea).op("wrap").i32(size - 1).op("i32add").i32(7).op("i32shr_u").i32((o.tlbCount - 1) * 32).op("i32and").tee(L.e);
-      c.load(8, o.tlb).get(L.ea).i64(-4096).op("i64and").op("i64eq");
-      c.get(L.e).load32(o.tlb + o.tlbAccess).get(L.access); if (write) c.i32(2).op("i32shl");
-      c.op("i32and").i32(0).op("i32ne").op("i32and");
-      if (write) { // no decoded code in the page
-        c.get(L.e).load(8, o.tlb + o.tlbPpf).i64(12).op("i64shr_u").op("wrap").i32(0xfffff).op("i32and").i32(2).op("i32shl").load32(o.stamps).op("i32eqz").op("i32and");
-      }
+      c.get(L.ea).op("wrap").i32(7).op("i32shr_u").i32((o.tlbCount - 1) * 32).op("i32and").tee(L.e);
+      c.load(8, o.tlb).get(L.ea).op("i64sub").i64(4096 - size).op("i64add").i64(4096 - size).op("i64le_u");
+      c.get(L.e).load(4, o.tlb + o.tlbAccess).get(L.access).op("extend_u").i64(write ? 2 : 0).op("i64shl").op("i64and").i64(0).op("i64ne").op("i32and");
+      if (write) c.get(L.e).load(8, o.tlb + o.tlbPpf).i64(12).op("i64shr_u").op("wrap").i32(0xfffff).op("i32and").i32(2).op("i32shl").load(4, o.stamps).op("i64eqz").op("i32and");
       if (aligned) c.get(L.ea).op("wrap").i32(size - 1).op("i32and").op("i32eqz").op("i32and");
       return c;
     };
-    const host = () => c.get(L.e).load32(o.tlb + o.tlbHost).get(L.ea).op("wrap").i32(4095).op("i32and").op("i32or");
+    const host = () => c.get(L.e).load(4, o.tlb + o.tlbHost).get(L.ea).i64(4095).op("i64and").op("i64or").op("wrap");
     const high = (i, n) => !i.ext && (n & 4) !== 0; // AH, CH, DH, BH
     const readReg = (i, n, size) => { // zero-extended i64
       if (size === 8) return c.get(R(n));
