@@ -307,6 +307,7 @@ EMSCRIPTEN_KEEPALIVE Bit32u *td_jit_layout(void)
   t[n++] = BX_INSERTED_OPCODE; t[n++] = sizeof(Bit32u);
   t[n++] = BxICacheMemPool;
   AT(eipPageBias); AT(pAddrFetchPage); AT(vmm[0]); AT(iCache.traceLinkTimeStamp);
+  t[n++] = (Bit32u) (void *) &jumps[0]; t[n++] = sizeof(jumps) / sizeof(jumps[0]);
   return t;
 }
 }

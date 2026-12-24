@@ -68,7 +68,7 @@ class Driver {
     // regions: how many there are per place; other code can come to the same place
     this.counts = new Map(); this.regions = new Map(); this.asked = new Set();
     this.samples = M._td_jit_samples() >>> 0;
-    this.base = this.table.length;          // the first place in the table for regions
+    this.base = this.env.o.base = this.table.length; // the first place in the table for regions
     this.modules = new Set(); this.total = 0; this.epoch = 0; this.aged = 0;
     this.waiting = new Map(); this.id = 0;  // requested modules and their memory
     this.busy = this.used = this.share = this.measured = 0; this.crowded = true; // see measure()
