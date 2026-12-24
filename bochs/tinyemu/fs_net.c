@@ -309,6 +309,58 @@ void file_buffer_read(FileBuffer *bs, size_t offset, uint8_t *buf,
 }
 #endif
 
+/* Reads from a file of the host (td_lib.js): the bytes read, or -1. The host
+   reads local files itself. Then an unchanged file needs no copy here: it stays
+   REG_STATE_UNLOADED while it is open, until the guest writes to it. */
+extern int td_host_read(const char *url, double offset, uint8_t *buf, int count);
+
+static int host_read(FSINode *n, uint64_t offset, uint8_t *buf, int count)
+{
+    FSBaseURL *bu = n->u.reg.base_url;
+    char fname[FILEID_SIZE_MAX], *url;
+    int ret;
+
+    if (!bu || bu->encrypted)
+        return -1;
+    file_id_to_filename(fname, n->u.reg.file_id);
+    url = compose_path(bu->url, fname);
+    ret = td_host_read(url, offset, buf, count);
+    free(url);
+    return ret;
+}
+
+/* All of the bytes, or an error: never less, since the file has them. */
+static int host_read_all(FSINode *n, uint64_t offset, uint8_t *buf, size_t size)
+{
+    size_t pos = 0;
+    int count, ret;
+
+    while (pos < size) {
+        count = size - pos < (1 << 20) ? size - pos : 1 << 20;
+        ret = host_read(n, offset + pos, buf + pos, count);
+        if (ret <= 0 || ret > count)
+            return -P9_EIO;
+        pos += ret;
+    }
+    return 0;
+}
+
+/* The guest changes a file that is not loaded: now it needs the content. */
+static int host_load(FSINode *n)
+{
+    int err;
+
+    if (file_buffer_resize(&n->u.reg.fbuf, n->u.reg.size) < 0)
+        return -P9_ENOSPC;
+    err = host_read_all(n, 0, n->u.reg.fbuf.data, n->u.reg.size);
+    if (err) {
+        file_buffer_reset(&n->u.reg.fbuf);
+        return err;
+    }
+    n->u.reg.state = REG_STATE_LOCAL;
+    return 0;
+}
+
 static int64_t to_blocks(FSDeviceMem *fs, uint64_t size)
 {
     return (size + fs->block_size - 1) >> fs->block_size_log2;
@@ -1031,6 +1083,8 @@ static int fs_open(FSDevice *fs1, FSQID *qid, FSFile *f, uint32_t flags,
         case REG_STATE_UNLOADED:
             {
                 FSOpenInfo *oi;
+                if (host_read(n, 0, NULL, 0) == 0)
+                    goto do_open;
                 /* need to load the file */
                 fs_preload_files(fs1, n->u.reg.file_id);
                 /* The state can be modified by the fs_preload_files */
@@ -1178,6 +1232,10 @@ static int fs_read(FSDevice *fs, FSFile *f, uint64_t offset,
     count1 = n->u.reg.size - offset;
     if (count1 < count)
         count = count1;
+    if (n->u.reg.state == REG_STATE_UNLOADED) {
+        int err = host_read_all(n, offset, buf, count);
+        return err ? err : count;
+    }
     file_buffer_read(&n->u.reg.fbuf, offset, buf, count);
     return count;
 }
@@ -1196,6 +1254,12 @@ static int fs_truncate(FSDevice *fs1, FSINode *n, uint64_t size)
     if (diff == 0)
         return 0;
     diff_blocks = to_blocks(fs, size) - to_blocks(fs, n->u.reg.size);
+    if (n->u.reg.state == REG_STATE_UNLOADED && size != 0 &&
+        host_read(n, 0, NULL, 0) == 0) {
+        int err = host_load(n);
+        if (err)
+            return err;
+    }
     /* currently cannot resize while loading */
     switch(n->u.reg.state) {
     case REG_STATE_LOADING:
@@ -1261,6 +1325,11 @@ static int fs_write(FSDevice *fs1, FSFile *f, uint64_t offset,
         return 0;
     if (n->u.reg.is_fscmd) {
         return fs_cmd_write(fs1, f, offset, buf, count);
+    }
+    if (n->u.reg.state == REG_STATE_UNLOADED) {
+        err = host_load(n);
+        if (err)
+            return err;
     }
     end = offset + count;
     if (end > n->u.reg.size) {

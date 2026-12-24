@@ -1373,10 +1373,12 @@ extern "C" EMSCRIPTEN_KEEPALIVE int td_grow_heap(double size)
 // Run the guest for one slice (~10 ms of emulated time, or until the CPU
 // halts). Returns 0 while running, 1 if the CPU is halted waiting for an
 // interrupt, -1 once Bochs has shut down.
+extern "C" void td_icache_ready(void); // cpu/icache.cc
 extern "C" EMSCRIPTEN_KEEPALIVE int td_run(void)
 {
   if (bx_pc_system.kill_bochs_request) return -1;
   bx_td_idle_usec = 0;
+  td_icache_ready();
   BX_CPU(0)->cpu_loop();
   bx_td_yield_request = false;
   if (bx_pc_system.kill_bochs_request) {

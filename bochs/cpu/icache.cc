@@ -51,6 +51,25 @@ void flushICaches(void)
   pageWriteStampTable.resetWriteStamps();
 }
 
+// For a snapshot: decoded code is of no use after a restore, so its memory is
+// zero there. An empty table is not zero: the next slice makes it one.
+static bool cleared = false;
+extern "C" void td_icache_clear(void)
+{
+  flushICaches();
+  for (unsigned i=0; i<BX_SMP_PROCESSORS; i++) {
+    memset((void *) BX_CPU(i)->iCache.entry, 0, sizeof(BX_CPU(i)->iCache.entry));
+    memset((void *) BX_CPU(i)->iCache.mpool, 0, sizeof(BX_CPU(i)->iCache.mpool));
+  }
+  cleared = true;
+}
+extern "C" void td_icache_ready(void)
+{
+  if (! cleared) return;
+  cleared = false;
+  flushICaches();
+}
+
 void handleSMC(bx_phy_address pAddr, Bit32u mask)
 {
   INC_SMC_STAT(smc);

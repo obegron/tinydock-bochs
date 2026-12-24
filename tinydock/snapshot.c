@@ -15,9 +15,12 @@ static void clear_free(void *start, void *end, size_t used, void *arg)
     }
 }
 
+extern void td_icache_clear(void); // bochs/cpu/icache.cc
+
 EMSCRIPTEN_KEEPALIVE size_t td_clear_free(void)
 {
     size_t cleared = 0;
+    td_icache_clear();
     malloc_inspect_all(clear_free, &cleared);
     return cleared;
 }
