@@ -76,6 +76,9 @@ interpreter's own handlers.
   not cover them, and `0 % 60` was NaN in JavaScript up to v0.11.0: the compiler
   turned a call into a jump that it must not. `tests/tail-calls.sh` finds such
   calls. Run it after an update of Emscripten.
+- `tests/simd-float.c` does the same for floating point in SSE, AVX, F16C and FMA.
+  DPPS, DPPD and VDPPS differ from an AMD Zen 3 in which of several NaNs they
+  return; everything else is the same.
 
 Several VMs in one process can share translated code (`store.cjs`). The main
 thread keeps a store, and each VM gets a port to it:

@@ -51,7 +51,7 @@ BX_CPP_INLINE Bit16u shift16RightJamming(Bit16u a, int count)
         z = a;
     }
     else if (count < 16) {
-        z = (a>>count) | ((a<<((-count) & 15)) != 0);
+        z = (a>>count) | ((Bit16u)(a<<((-count) & 15)) != 0);
     }
     else {
         z = (a != 0);
