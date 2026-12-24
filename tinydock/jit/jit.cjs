@@ -10,7 +10,7 @@ const { describe, V } = require("./vector.cjs");
 const LAYOUT = ["regs", "rip", "prevRip", "icount", "lastSync", "asyncEvent", "flagResult", "flagAux", "tlb",
   "alignMask", "userPl", "entries", "pool", "mode", "fsBase", "gsBase", "countdown", "stamps",
   "tlbSize", "tlbCount", "tlbPpf", "tlbHost", "tlbAccess", "instrSize", "entrySize", "entryCount",
-  "inserted", "countdownSize", "poolCount", "pageBias", "pageAddr", "xmm", "linkStamp", "jumps", "jumpCount"];
+  "inserted", "countdownSize", "poolCount", "pageBias", "pageAddr", "xmm", "linkStamp", "jumps", "jumpCount", "crc"];
 
 // ---- WebAssembly encoding
 const I32 = 0x7f, I64 = 0x7e, V128 = 0x7b, VOID = 0x40;
@@ -150,6 +150,7 @@ function classify(name) {
   if ((m = /^SET(\w+)_Eb$/.exec(name)) && CC[m[1]]) return { k: "set", cc: m[1], size: 1, reads: 1 };
   if ((m = /^(CMPXCHG|XADD|XCHG)_E([bdq])G\2$/.exec(name)) && (m[1] === "XCHG" || m[2] !== "b")) // only with memory
     return { k: m[1] === "XCHG" ? "swap" : m[1].toLowerCase(), size: SIZES[m[2]], writes: m[1] === "XCHG" ? 0 : 1 };
+  if ((m = /^CRC32_GdE([bwdq])$/.exec(name))) return { k: "crc", size: SIZES[m[1]] };
   if (name === "PUSH_Eq") return { k: "push" };
   if (name === "POP_Eq") return { k: "pop" };
   if ((m = /^(ADC|SBB)_(?:E([wdq])G\2|G([wdq])E\3|E([wdq])(?:Id|Iw|sIb))$/.exec(name))) // bytes are rare
@@ -165,7 +166,7 @@ function classify(name) {
 // Handlers that touch neither registers nor flags of ours: nothing to reload.
 const LEAVES_STATE = /^(?:V(?:128|256)_)?V?(MOV(APS|UPS|DQA|DQU|APD|UPD|SS|SD|HPS|HPD|LPS|LPD)|ZEROUPPER|PREFETCH|PXOR|XORPS|XORPD|POR|PAND|PADD|PSUB|PCMP(EQ|GT)|PUNPCK|PSHUF|PSRL|PSLL|PSRA|PMAX|PMIN|SHUFP|UNPCK|PALIGN|ADDS|SUBS|MULS|DIVS|SQRT|ANDP|ORP|AESENC|AESDEC|CVTDQ|CVTTPS|INSERTPS|PCLMUL|PBLEND)/;
 
-const MEMORY_KINDS = new Set(["alu", "mov", "movx", "unary", "shift", "cmov", "set", "calli", "jmpi", "adx", "imul", "mul", "mulx", "rotate", "rorx", "shiftx", "andn", "movbe", "bit", "count", "vector", "pushm", "cmpxchg", "xadd", "swap"]);
+const MEMORY_KINDS = new Set(["alu", "mov", "movx", "unary", "shift", "cmov", "set", "calli", "jmpi", "adx", "imul", "mul", "mulx", "rotate", "rorx", "shiftx", "andn", "movbe", "bit", "count", "vector", "pushm", "cmpxchg", "xadd", "swap", "crc"]);
 
 // Addresses in the emulator, the names of opcodes, and what they do to the flow.
 function environment(M, { count = false } = {}) {
@@ -241,7 +242,7 @@ class Jit {
     if (i.k === "push" && i.form !== "I" && !i.reg) i.k = "pushm";
     if (["cmpxchg", "xadd", "swap"].includes(i.k)) { if (i.reg) return false; }
     else if (i.lock && i.k !== "nop" && !(i.k === "alu" || i.k === "unary")) return false;
-    if (i.rep && !(i.k === "nop" || ["adx", "vector", "count"].includes(i.k) || ["jmp", "jcc", "call", "calli", "jmpi", "ret"].includes(i.k))) return false;
+    if (i.rep && !(i.k === "nop" || ["adx", "vector", "count", "crc"].includes(i.k) || ["jmp", "jcc", "call", "calli", "jmpi", "ret"].includes(i.k))) return false;
     if (MEMORY_KINDS.has(i.k) && !i.reg && i.form !== "Iq" || i.k === "lea") {
       if (!i.as64 || i.base > 16 && i.base !== 19) return false;
       if (i.k !== "lea" && i.seg > 5 && i.seg !== 7) return false;
@@ -904,6 +905,15 @@ class Jit {
           c.get(res).i64(1).op("i64xor").i64(8).op("i64shl").set(f.rest); // PF is 0
           flags = f; c.get(res).set(R(i.dst)); return;
         }
+        case "crc": { // a lookup for each byte, in tables of the emulator (crc32.cc)
+          const v = i.reg ? temp(I64) : loadValue(i, size), crc = temp(I64), x = temp(I64);
+          if (i.reg) readReg(i, i.src, size).set(v);
+          readReg(i, i.dst, 4).tee(crc).get(v).op("i64xor").set(x);
+          if (size < 4) c.get(crc).i64(8 * size).op("i64shr_u"); else c.i64(0);
+          c.op("wrap");
+          for (let n = 0; n < size; n++) c.get(x).i64(8 * n).op("i64shr_u").op("wrap").i32(255).op("i32and").i32(2).op("i32shl").load32(this.o.crc + 1024 * (size - 1 - n)).op("i32xor");
+          c.op("extend_u").set(R(i.dst)); return;
+        }
         case "bswap": readReg(i, i.dst, size); swapped(size); c.set(R(i.dst)); return;
         case "movbe": {
           if (form === "GE") { const v = loadValue(i, size); c.get(v); swapped(size); c.set(R(i.dst)); return; }
@@ -1159,6 +1169,7 @@ class Jit {
       case "rorx": if (i.reg) read(i.src); write(i.dst); break;
       case "shiftx": if (i.reg) read(i.src); read(i.src2); write(i.dst); break;
       case "andn": read(i.src); if (i.reg) read(i.src2); write(i.dst); break;
+      case "crc": read(i.dst); if (i.reg) read(i.src, size); write(i.dst); break;
       case "bswap": read(i.dst); write(i.dst); break;
       case "movbe": if (i.form === "GE") write(i.dst); else read(i.src); break;
       case "bit": read(i.dst); if (i.by === "G") read(i.src); if (i.op) write(i.dst); break;
