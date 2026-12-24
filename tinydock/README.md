@@ -72,6 +72,10 @@ interpreter's own handlers.
   loops and compares them with a model, without a VM; 4,000 take 11 s. The C
   programs in `tests/` run in a guest: `stale.c` for code that changes, `alias.c`
   for one code page at two addresses, `blocks.c` for REP MOVS and REP STOS.
+- `tests/x87.c` compares all x87 instructions with a real CPU. The other checks do
+  not cover them, and `0 % 60` was NaN in JavaScript up to v0.11.0: the compiler
+  turned a call into a jump that it must not. `tests/tail-calls.sh` finds such
+  calls. Run it after an update of Emscripten.
 
 Several VMs in one process can share translated code (`store.cjs`). The main
 thread keeps a store, and each VM gets a port to it:
