@@ -61,6 +61,12 @@ static bool attach(TdRegion *r, bxICacheEntry_c *entry)
   return true;
 }
 
+// Calls that compiled code made as real calls and that still wait: where each
+// goes on. A RET to that place returns to it. cpu_loop() starts at 0 again.
+Bit32u td_jit_depth;
+bool td_jit_trying; // exception() throws a TdFault then, and does no more
+static Bit64u waiting[32];
+
 // For tests: translate every trace when it is decoded. 1: user code, 2: all.
 static int td_jit_eager = 0;
 // A place in the code: an address below 1 TB in 40 bits, then the mode.
@@ -113,16 +119,26 @@ void td_jit_sample(void)
 }
 
 extern "C" {
-// Called by compiled code when an access is not a plain TLB hit. The state
-// was written back, with prev_rip at the instruction: these can fault.
-EMSCRIPTEN_KEEPALIVE Bit64u td_jit_read(Bit32u seg, Bit64u laddr, Bit32u size)
+// Compiled code asks for the place of an operand when it is not a plain TLB hit.
+// how: size, 256 write, 512 aligned. This fills the TLB. 0: the interpreter must
+// run the instruction, as it can fault, crosses pages, is not in RAM or changes
+// code. Nothing has happened then that the guest could see.
+EMSCRIPTEN_KEEPALIVE Bit32u td_jit_place(Bit64u laddr, Bit32u how)
 {
-  switch (size) {
-    case 1: return BX_CPU_THIS_PTR read_linear_byte(seg, laddr);
-    case 2: return BX_CPU_THIS_PTR read_linear_word(seg, laddr);
-    case 4: return BX_CPU_THIS_PTR read_linear_dword(seg, laddr);
-    default: return BX_CPU_THIS_PTR read_linear_qword(seg, laddr);
+  Bit32u size = how & 255, offset = PAGE_OFFSET(laddr);
+  bool write = how & 256;
+  if (offset + size > 4096 || ! IsCanonical(laddr) || (how & 512 && laddr & (size - 1))) return 0;
+  bx_TLB_entry *entry = BX_DTLB_ENTRY_OF(laddr, 0);
+  td_jit_trying = true;
+  try { BX_CPU_THIS_PTR translate_linear(entry, laddr, USER_PL, write ? BX_WRITE : BX_READ); }
+  catch (const TdFault &) { return 0; }
+  td_jit_trying = false;
+  if (entry->lpf != LPFOf(laddr) || BX_CPU_THIS_PTR async_event) return 0;
+  if (write) {
+    Bit32u lines = 1 << (offset >> 7) | 1 << ((offset + size - 1) >> 7);
+    if (pageWriteStampTable.getFineGranularityMapping(entry->ppf) & lines) return 0;
   }
+  return entry->hostPageAddr | offset;
 }
 EMSCRIPTEN_KEEPALIVE void td_jit_link(bxInstruction_c *i)
 {
@@ -163,7 +179,8 @@ EMSCRIPTEN_KEEPALIVE void td_jit_dispatch(bxInstruction_c *i)
 //   instructions bxInstruction_c as decoded
 //   handlers     Bit32u each: the usual handler outside of a group
 //   page         4096 bytes of code
-// flow: per opcode 1 conditional jump, 2 jump, 3 call, 4 leaves the page's flow.
+// flow: per opcode 1 conditional jump, 2 jump, 3 call, 4 leaves the page's flow,
+// 5 indirect call. The code behind a call to another page belongs to the region.
 static const unsigned COLLECT = 640;
 static Bit8u flow[BX_IA_LAST + 1];
 static struct {
@@ -194,6 +211,7 @@ EMSCRIPTEN_KEEPALIVE void *td_jit_collect(double address, Bit32u mode, Bit32u ma
       if (i->getIaOpcode() == BX_INSERTED_OPCODE) break;
       unsigned group = i->ilen(), own = ((const Bit8u *) i)[21], next = offset + (own ? own : group), kind = flow[i->getIaOpcode()];
       if (next > 4096) break;
+      if (kind == 5 || (kind == 3 && (Bit32u) (offset + group + (Bit32s) i->Id()) >= 4096)) { QUEUE(next); break; }
       if (kind == 4) break;
       if (kind) QUEUE((Bit32u) (offset + group + (Bit32s) i->Id()));
       if (kind > 1) break;
@@ -299,7 +317,7 @@ EMSCRIPTEN_KEEPALIVE const char *td_jit_opcode(int op)
 // Where things are, in the order that jit.cjs names them.
 EMSCRIPTEN_KEEPALIVE Bit32u *td_jit_layout(void)
 {
-  static Bit32u t[40];
+  static Bit32u t[44];
   unsigned n = 0;
   BX_CPU_C *cpu = BX_CPU(0);
 #define AT(field) t[n++] = (Bit32u) (void *) &cpu->field
@@ -321,6 +339,7 @@ EMSCRIPTEN_KEEPALIVE Bit32u *td_jit_layout(void)
   Bit32u features = 0;
   for (Bit32u bits : cpu->ia_extensions_bitmask) features = (features ^ bits) * 0x01000193;
   t[n++] = features;
+  t[n++] = (Bit32u) &td_jit_depth; t[n++] = (Bit32u) &waiting[0]; t[n++] = sizeof(waiting) / sizeof(waiting[0]);
   return t;
 }
 }

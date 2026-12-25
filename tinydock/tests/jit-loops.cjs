@@ -139,7 +139,7 @@ function pack(prog) {
 let ref, copies, jitErr = null, why = "", loopsSeen = 0;
 const tlbEntry = A.tlb + Number(LIN >> 12n & 1023n) * 32;
 const tlb = on => { p(tlbEntry, on ? LIN : M64); p(tlbEntry + 8, PPF); dv.setUint32(tlbEntry + 16, HOST, true); dv.setUint32(tlbEntry + 20, 0xf, true); };
-const stats = { checks: 0, reads: 0, steps: 0, exits: 0, instructions: 0 };
+const stats = { checks: 0, places: 0, refused: 0, steps: 0, exits: 0, instructions: 0 };
 function check(where, prev) {
   stats.checks++; const n = Number(g(A.icount) - 1000n);
   if (n < ref.n) throw new Error(`${where}: count went back: ${n} after ${ref.n}`);
@@ -155,7 +155,9 @@ function check(where, prev) {
 const toMem = () => { for (let r = 0; r < 16; r++) p(A.regs + r * 8, ref.r[r]); encode(ref.f); for (let r = 0; r < 4; r++) { p(A.xmm + r * 32, ref.x[r]); p(A.xmm + r * 32 + 8, ref.x[r] >> 64n); } new Uint8Array(mem.buffer, HOST, 4096).set(ref.m); };
 const handler = copy => { stats.steps++; check("handler", true); const i = copies.get(copy); const j = ref.step(); if (i !== j) throw new Error(`handler of ${i?.n} want ${j.n}`);
   toMem(); p(A.rip, RIPBASE + BigInt(ref.rip)); p(A.prevRip, RIPBASE + BigInt(ref.rip)); p(A.icount, g(A.icount) + 1n); if (i.t === "end") dv.setUint32(A.asyncEvent, 1, true); else tlb(pick(3)); };
-const read = (seg, la, size) => { stats.reads++; check("read", true); const o = Number(BigInt.asUintN(64, la) - LIN), i = ref.prog.get(ref.rip); if (o !== ref.at(i) || seg !== 3) throw new Error("read address"); tlb(pick(3)); return BigInt.asIntN(64, ref.ld(o, size)); };
+// Where the operand at la is, or 0: the region is left before the instruction then,
+// and the check after it compares all registers, flags and memory.
+const place = (la, how) => { stats.places++; const o = Number(BigInt.asUintN(64, la) - LIN); if (!(o >= 0 && o + (how & 255) <= 256)) throw new Error("address of an operand"); tlb(pick(3)); if (pick(8)) return HOST + o; stats.refused++; return 0; };
 const leave = () => { stats.exits++; };
 // a module that turns the JS handler into one for the table
 const tramp = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,0x61,0x73,0x6d,1,0,0,0, 1,5,1,0x60,1,0x7f,0, 2,7,1,1,0x65,1,0x68,0,0, 3,2,1,0, 7,5,1,1,0x66,0,1, 10,8,1,6,0,0x20,0,0x10,0,0x0b])), { e: { h: handler } });
@@ -166,7 +168,7 @@ for (let k = 0; k < count; k++) {
   const jit = new Jit({ o: A, names }, {}); jit.block = pick(2) ? BLOCK : 0; jit.next = 8; jit.end = 1 << 17; jit.load(buf);
   let inst;
   try { const r = jit.generate(0x5000 + prog.start, 14); const mod = buildModule([r.code], jit.shared());
-    inst = new WebAssembly.Instance(new WebAssembly.Module(mod), { e: { m: mem, t: table, b: BLOCK, link: leave, read, dispatch: leave } });
+    inst = new WebAssembly.Instance(new WebAssembly.Module(mod), { e: { m: mem, t: table, b: BLOCK, link: leave, place, dispatch: leave } });
     copies = new Map(jit.fills.map(([to, i]) => [BLOCK + to, at.get(i.at)]));
   } catch (e) { failures++; console.log("GENERATE", k, e.message); continue; }
   try { for (let run = 0; run < 6; run++) {

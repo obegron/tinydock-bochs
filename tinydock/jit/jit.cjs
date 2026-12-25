@@ -10,7 +10,8 @@ const { describe, V } = require("./vector.cjs");
 const LAYOUT = ["regs", "rip", "prevRip", "icount", "lastSync", "asyncEvent", "flagResult", "flagAux", "tlb",
   "alignMask", "userPl", "entries", "pool", "mode", "fsBase", "gsBase", "countdown", "stamps",
   "tlbSize", "tlbCount", "tlbPpf", "tlbHost", "tlbAccess", "instrSize", "entrySize", "entryCount",
-  "inserted", "countdownSize", "poolCount", "pageBias", "pageAddr", "xmm", "linkStamp", "jumps", "jumpCount", "crc", "features"];
+  "inserted", "countdownSize", "poolCount", "pageBias", "pageAddr", "xmm", "linkStamp", "jumps", "jumpCount", "crc", "features",
+  "depth", "waiting", "waitingSize"];
 
 // ---- WebAssembly encoding
 const I32 = 0x7f, I64 = 0x7e, V128 = 0x7b, VOID = 0x40;
@@ -20,7 +21,7 @@ function sleb(out, n) { // BigInt or number
   for (;;) { const b = Number(n & 127n); n >>= 7n; if ((n === 0n && !(b & 64)) || (n === -1n && b & 64)) { out.push(b); return; } out.push(b | 128); }
 }
 const O = { // opcodes without immediates
-  return: 0x0f, drop: 0x1a, select: 0x1b,
+  unreachable: 0x00, return: 0x0f, drop: 0x1a, select: 0x1b,
   i32eqz: 0x45, i32eq: 0x46, i32ne: 0x47, i32lt_s: 0x48, i32lt_u: 0x49, i32ge_s: 0x4e, i32ge_u: 0x4f,
   i64eqz: 0x50, i64eq: 0x51, i64ne: 0x52, i64lt_s: 0x53, i64lt_u: 0x54, i64gt_s: 0x55, i64gt_u: 0x56, i64le_s: 0x57, i64le_u: 0x58, i64ge_s: 0x59, i64ge_u: 0x5a,
   i32add: 0x6a, i32sub: 0x6b, i32and: 0x71, i32or: 0x72, i32xor: 0x73, i32shl: 0x74, i32shr_s: 0x75, i32shr_u: 0x76, i32rotl: 0x77,
@@ -88,19 +89,19 @@ const text = s => [s.length, ...Buffer.from(s)];
 const vector = items => { const n = []; uleb(n, items.length); return n.concat(...items); };
 
 // Function indices: imports, then what all regions of a module share, then the regions.
-const SLOW_LINK = 0, READ = 1, SLOW_JUMP = 2, STEP = 3, LINK = 4, JUMP = 5, REGIONS = 6, T_HANDLER = 0, T_STEP = 1, T_READ = 2;
+const SLOW_LINK = 0, PLACE = 1, SLOW_JUMP = 2, STEP = 3, LINK = 4, JUMP = 5, CALL = 6, REGIONS = 7, T_HANDLER = 0, T_STEP = 1, T_PLACE = 2, T_CALL = 3;
 function buildModule(functions, shared) {
   const all = [...shared, ...functions], bodies = all.map(f => { const b = f.bytes(), n = []; uleb(n, b.length); return n.concat(b); });
   return Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-    ...section(1, vector([[0x60, 1, I32, 0], [0x60, 5, I64, I64, I32, I32, I32, 1, I32], [0x60, 3, I32, I64, I32, 1, I64]])),
+    ...section(1, vector([[0x60, 1, I32, 0], [0x60, 5, I64, I64, I32, I32, I32, 1, I32], [0x60, 2, I64, I32, 1, I32], [0x60, 3, I32, I64, I32, 1, I32]])),
     ...section(2, vector([
       [...text("e"), ...text("m"), 2, 1, 0, ...[0x80, 0x80, 4]].flat(),
       [...text("e"), ...text("t"), 1, 0x70, 0, 0],
       [...text("e"), ...text("b"), 3, I32, 0],
       [...text("e"), ...text("link"), 0, T_HANDLER],
-      [...text("e"), ...text("read"), 0, T_READ],
+      [...text("e"), ...text("place"), 0, T_PLACE],
       [...text("e"), ...text("dispatch"), 0, T_HANDLER]])),
-    ...section(3, vector([[T_STEP], [T_HANDLER], [T_HANDLER], ...functions.map(() => [T_HANDLER])])),
+    ...section(3, vector([[T_STEP], [T_HANDLER], [T_HANDLER], [T_CALL], ...functions.map(() => [T_HANDLER])])),
     ...section(7, vector(functions.map((_, n) => { const i = []; uleb(i, n + REGIONS); return [...text("f" + n), 0, ...i]; }))),
     ...section(0, [...text("metadata.code.branch_hint"), ...vector(all.flatMap((f, n) => f.hints.length ? [f.hintBytes(n + STEP)] : []))]),
     ...section(10, vector(bodies))]);
@@ -179,7 +180,7 @@ function environment(M, { count = false } = {}) {
   o.counters = 0;
   if (count) { o.counters = M._malloc(COUNTERS.length * 8) >>> 0; new Uint8Array(M.wasmMemory.buffer, o.counters, COUNTERS.length * 8).fill(0); }
   const heap = new Uint8Array(M.wasmMemory.buffer), flow = M._td_jit_flow() >>> 0;
-  const kinds = { jcc: 1, jmp: 2, call: 3, ret: 4, calli: 4, jmpi: 4 };
+  const kinds = { jcc: 1, jmp: 2, call: 3, ret: 4, calli: 5, jmpi: 4 };
   for (let op = 0; ; op++) {
     let p = M._td_jit_opcode(op) >>> 0, s = ""; if (!p) break;
     while (heap[p]) s += String.fromCharCode(heap[p++]);
@@ -188,19 +189,19 @@ function environment(M, { count = false } = {}) {
   if (count) { o.stepsOf = M._malloc(names.length * 8) >>> 0; new Uint8Array(M.wasmMemory.buffer, o.stepsOf, names.length * 8).fill(0); }
   return { o, names };
 }
-const COUNTERS = ["entries", "instructions", "steps", "slowReads", "exitLink", "exitPlain", "exitHandler", "exitTurn"];
+const COUNTERS = ["entries", "instructions", "steps", "fills", "leaves", "exitLink", "exitPlain", "exitHandler", "exitTurn", "callOut", "callBack", "retBack"];
 
 class Jit {
   // env: o (addresses in the emulator, see environment()) and names of opcodes.
   // Each module has memory of its own: a mark that it was used, then copies. block: its
   // address, or 0 if other VMs can get the module: then it is an import. next:
   // the first free place in it.
-  constructor(env, { maxInstructions = 400, skip = [] } = {}) {
+  constructor(env, { maxInstructions = 400, skip = [], calls = 60 } = {}) {
     this.skip = new Set(skip);
     this.o = env.o; this.names = env.names; this.counters = env.o.counters;
     this.max = maxInstructions; this.kinds = [];
     this.block = 0; this.next = 0; this.end = 0;
-    this.stepped = 0;
+    this.stepped = 0; this.calls = calls;
   }
   // The region that td_jit_collect() copied.
   load(data) {
@@ -298,6 +299,10 @@ class Jit {
         i.last = false;
         instrs.set(off, i);
         if (/^(J|LOOP|CALL|RET)/.test(i.name) && i.k === "other") i.ends = true;
+        // A call to elsewhere is a call of WebAssembly, and goes on behind it. Not
+        // in a large region: what follows is often cold, and has to be compiled.
+        i.out = instrs.size <= this.calls && (i.k === "calli" || i.k === "call" && (i.groupEnd + i.id < 0 || i.groupEnd + i.id >= 4096));
+        if (i.out) { leaders.add(i.end); queue.push(i.end); if (i.k === "call") i.target = i.groupEnd + i.id; break; }
         if (i.k === "ret" || i.k === "calli" || i.k === "jmpi") { i.ends = true; break; }
         if (i.k === "jcc" || i.k === "jmp" || i.k === "call") {
           i.target = i.groupEnd + i.id;
@@ -320,6 +325,7 @@ class Jit {
       for (let off = l; ;) {
         const i = instrs.get(off);
         b.code.push(i); off = i.end;
+        if (i.out) { b.succ = [i.end]; break; }
         if (i.k === "jcc") { b.succ = [i.target, i.end]; break; }
         if (i.k === "jmp" || i.k === "call") { b.succ = [i.target]; break; }
         if (i.ends || (i.last && this.endsTrace(i))) break;
@@ -400,7 +406,7 @@ class Jit {
     if (!r) return null;
     this.analyse(r); this.flagsDead(r); this.placeRegisters(r);
     const c = new Code(1), o = this.o; c.memory = this.block;
-    const L = { base: c.local(I64), n: c.local(I32), limit: c.local(I32), access: c.local(I32), fr: c.local(I64), fa: c.local(I64), ea: c.local(I64), t: c.local(I64), e: c.local(I32) };
+    const L = { base: c.local(I64), n: c.local(I32), limit: c.local(I32), access: c.local(I32), fr: c.local(I64), fa: c.local(I64), ea: c.local(I64), t: c.local(I64), e: c.local(I32), host: c.local(I32), left: c.local(I64) };
     const reg = Array(16).fill(-1);
     const R = n => { if (!(n >= 0 && n < 16)) throw new Error("register " + n); if (reg[n] < 0) reg[n] = c.local(I64); return reg[n]; };
     let writesFlags = false, loops = false, memoryUsed = false;
@@ -507,11 +513,13 @@ class Jit {
     const spill = () => {
       vspill();
       for (let n = 0; n < 16; n++) if (dirty & 1 << n) c.i32(o.regs + n * 8).get(R(n)).store(8);
-      if (flags.k !== "mem" && !flags.clean) {
-        const f = flags;
-        c.i32(o.flagResult); result(f).store(8);
-        c.i32(o.flagAux); aux(f).store(8);
-      }
+      spillFlags();
+    };
+    const spillFlags = () => {
+      if (flags.k === "mem" || flags.clean) return;
+      const f = flags;
+      c.i32(o.flagResult); result(f).store(8);
+      c.i32(o.flagAux); aux(f).store(8);
     };
     const setRip = rip => { c.i32(o.rip); rip(); c.store(8); };
     const setPrevious = rip => { c.i32(o.prevRip); rip(); c.store(8); };
@@ -531,6 +539,23 @@ class Jit {
       spill(); counted("exitHandler"); setRip(ripAt(i.end)); setPrevious(ripAt(i.offset)); count();
       const copy = copyOf(i);
       c.own(copy).i32(this.handler(i)).returnCallIndirect(T_HANDLER);
+    };
+    // Leave before instruction i, which the interpreter runs. This is rare but
+    // stands behind each access to memory, so all of them share the code that
+    // brings registers to memory (see leaveShared). L.left says which, and where.
+    // A region that starts with i would only start again: its handler runs then.
+    let left = 0, leftLabel;
+    const leaveAt = i => {
+      if (i.offset === r.start) { handOver(i); return; }
+      vspill(); spillFlags(); counted("leaves"); left |= dirty;
+      c.i64(BigInt(dirty) << 32n | BigInt(since) << 12n | BigInt(i.offset)).set(L.left).br(leftLabel); c.usesLeft = true;
+    };
+    const leaveShared = () => {
+      for (let n = 0; n < 16; n++) if (left & 1 << n) c.get(L.left).i64(1n << BigInt(32 + n)).op("i64and").op("i64eqz").op("i32eqz").if().i32(o.regs + n * 8).get(R(n)).store(8).end();
+      const rip = () => c.get(L.base).get(L.left).i64(4095).op("i64and").op("i64add");
+      setRip(rip); setPrevious(rip);
+      since = 0; live = true;
+      c.get(L.n).get(L.left).op("wrap").i32(12).op("i32shr_u").op("i32add").set(L.n); count(); c.op("return");
     };
     const limit = () => { if (loops) c.i32(o.countdown).load32().i32(o.icount).load32().i32(o.lastSync).load32().op("i32sub").op("i32sub").set(L.limit); };
     // Run the interpreter's handler of instruction i, and go on after it.
@@ -571,7 +596,16 @@ class Jit {
       if (aligned) c.get(L.ea).op("wrap").i32(size - 1).op("i32and").op("i32eqz").op("i32and");
       return c;
     };
-    const host = () => c.get(L.e).load(4, o.tlb + o.tlbHost).get(L.ea).i64(4095).op("i64and").op("i64or").op("wrap");
+    // Where the operand at L.ea is, in L.host. All that can fail in an instruction is
+    // here, before it changes anything: then the interpreter runs all of it.
+    const place = (i, size, write, aligned) => {
+      lookup(size, write, aligned).if(true, I32);
+      c.get(L.e).load(4, o.tlb + o.tlbHost).get(L.ea).i64(4095).op("i64and").op("i64or").op("wrap");
+      c.else(); counted("fills");
+      c.get(L.ea).i32(size | (write ? 256 : 0) | (aligned ? 512 : 0)).call(PLACE).tee(L.host).op("i32eqz").if(false); leaveAt(i.real ?? i); c.end();
+      c.get(L.host).end().set(L.host);
+    };
+    const host = () => c.get(L.host);
     const high = (i, n) => !i.ext && (n & 4) !== 0; // AH, CH, DH, BH
     const readReg = (i, n, size) => { // zero-extended i64
       if (size === 8) return c.get(R(n));
@@ -707,48 +741,18 @@ class Jit {
 
     // ---- one instruction
     const canDo = i => i.k !== "other";
-    // Leaves the state as after the instruction. Memory operands: value(a) gets
-    // the loaded value in a local; the slow way runs the interpreter.
     const memory = (i, size, write, fast, aligned) => {
-      const { use, def } = this.effects(i), writesHere = i.writes;
-      need(use); // before the ways part
+      need(this.effects(i).use);
       address(i).set(L.ea);
-      const before = flags, dirtyBefore = dirty, vectors = [new Set(vhave), new Set(vdirty)];
-      lookup(size, write, aligned).if(true);
+      place(i, size, write, aligned);
       fast();
-      if (writesHere) materialise();
-      const after = flags;
-      c.else();
-      const after2 = [vhave, vdirty];
-      flags = before; dirty = dirtyBefore; [vhave, vdirty] = vectors;
-      step(i.real ?? i);
-      [vhave, vdirty] = after2;
-      for (const h of vhave) if (!vectors[0].has(h) || i.k === "vector" && h >> 1 === i.dst) c.i32(vplace(h)).vload().set(H(h));
-      for (let n = 0; n < 16; n++) if (def & 1 << n) c.i32(o.regs + n * 8).load(8).set(R(n));
-      if (writesHere) { c.i32(o.flagResult).load(8).set(L.fr); c.i32(o.flagAux).load(8).set(L.fa); }
-      wentSlow(1);
-      c.end();
-      flags = writesHere ? { k: "local" } : after;
     };
-    // The slow way brought icount up to date; the fast way did not.
-    const wentSlow = extra => { c.i32(-(since + extra)).set(L.n); live = true; }; // L.n is 0 until then
-    // Loads: the value goes to a local on both ways, flags stay lazy.
     const loadValue = (i, size) => {
       const value = temp(I64);
       need(this.effects(i.real ?? i).use);
       address(i).set(L.ea);
-      lookup(size, false).if(true);
+      place(i, size, false);
       host().load(size).set(value);
-      c.else();
-      // the read helper can fault: the state is as before the instruction
-      spill(); counted("slowReads"); setRip(ripAt(i.end)); setPrevious(ripAt(i.offset)); count();
-      c.i32(i.seg > 5 ? 3 : i.seg).get(L.ea).i32(size).call(READ).set(value);
-      limit();
-      // The read is not repeated: it can be of a device. If it raised an event,
-      // the region ends at the next turn of a loop, or before.
-      if (loops) c.i32(o.asyncEvent).load32().if(false).i32(-0x40000000).set(L.limit).end();
-      wentSlow(0);
-      c.end();
       return value;
     };
     const canonical = v => c.get(v).i64(16).op("i64shl").i64(16).op("i64shr_s").get(v).op("i64eq");
@@ -1041,14 +1045,34 @@ class Jit {
       }
       throw new Error("kind " + i.k);
     };
-    // Push the return address of a call. What is not simple is handed over whole.
+    // Push the return address of a call.
     const pushReturn = i => {
       address(stackSlot(i, -8)).set(L.ea);
-      lookup(8, true).if(true);
+      place(i, 8, true);
       host(); ripAt(i.end)().store(8);
       c.get(R(4)).i64(8).op("i64sub").set(R(4));
-      c.else(); handOver(i); c.end();
       have |= 16; dirty |= 16;
+    };
+
+    // The call i as a call of WebAssembly, see callFunction(). It goes on behind it.
+    const callOut = (i, to) => {
+      const direct = i.k === "call";
+      spill(); setRip(to); setPrevious(to); count(); counted("callOut");
+      if (direct) { i.linked = true; c.own(copyOf(i)); } else c.i32(0);
+      ripAt(i.end)(); c.i32(this.mode).call(CALL).if(false).op("return").end();
+      counted("callBack");
+      c.i32(1).i32(o.userPl).load8().op("i32shl").set(L.access);
+      limit();
+      vhave = new Set(); vdirty = new Set(); have = 0; dirty = 0; flags = { k: "mem" };
+      c.i32(0).set(L.n); live = true; since = 0;
+    };
+    const goBack = to => {
+      const depth = temp(I32);
+      spill(); setRip(to); setPrevious(to); count();
+      c.i32(o.depth).load32().tee(depth).if();
+      c.get(depth).i32(3).op("i32shl").load(8, o.waiting - 8); to(); c.op("i64eq").if(true); counted("retBack"); c.op("return").end();
+      c.end();
+      counted("exitHandler"); c.i32(0).returnCall(JUMP);
     };
 
     // ---- the control flow
@@ -1094,11 +1118,15 @@ class Jit {
           let v;
           if (i.k === "ret") v = loadValue(stackSlot(i, 0), 8);
           else if (i.k !== "call") { if (i.reg) c.get(R(i.dst)).set(v = temp(I64)); else v = loadValue(i, 8); }
-          if (v !== undefined) { canonical(v).op("i32eqz").if(false); handOver(i); c.end(); }
+          if (v !== undefined) { canonical(v).op("i32eqz").if(false); leaveAt(i); c.end(); }
           if (i.k === "ret") { c.get(R(4)).i64(8 + (i.id & 0xffff)).op("i64add").set(R(4)); have |= 16; dirty |= 16; }
           else if (i.k !== "jmpi") pushReturn(i);
           since++;
-          if (i.k === "call") branch(b, i.target, i); else leaveTo(() => c.get(v), "exitHandler");
+          const to = i.k === "call" ? ripAt(i.target) : () => c.get(v);
+          if (i.out && inside(b, i.end)) { callOut(i, to); branch(b, i.end); }
+          else if (i.k === "call") branch(b, i.target, i);
+          else if (i.k === "ret") goBack(to);
+          else leaveTo(to, "exitHandler");
           return;
         }
         if (last && !b.succ.length) { handOver(i); return; } // ends the trace
@@ -1131,11 +1159,14 @@ class Jit {
     c.own(0).i32(1).store32();
     c.i32(o.rip).load(8).i64(first.end).op("i64sub").set(L.base);
     limit();
+    c.block(); leftLabel = c.depth;
     if (start.header) {
       if (writesFlags && !start.dead) getFlags();
       need(start.have);
       tree(start);
     } else { start.inline = true; tree(start); }
+    c.op("unreachable").end();
+    if (left || c.usesLeft) leaveShared();
     r.code = c; r.first = first;
     return r;
   }
@@ -1208,6 +1239,7 @@ class Jit {
   // before a loop that uses it.
   placeRegisters(r) {
     const after = (i, dirty, have) => {
+      if (i.out) return [0, 0];
       if (i.k === "other") return [0, LEAVES_STATE.test(i.name) ? have : 0];
       const { use, def } = this.effects(i);
       return [dirty | def, have | use | def];
@@ -1292,6 +1324,25 @@ class Jit {
     c.i32(0).returnCall(SLOW_JUMP);
     return c;
   }
-  shared() { return [this.stepFunction(), this.linkFunction(), this.jumpFunction()]; }
+  // call(i or 0, end, mode): what runs from RIP on, up to the RET that goes to end,
+  // see goBack(). i keeps the link; 0: by the table. Leaves 0 when the caller may go
+  // on at end. Else all calls that wait return to the interpreter's loop: something
+  // came back for another reason (an event, a store to code, too many links), or the
+  // code behind the call may no longer be the same: TLB flush, mode, alignment check.
+  callFunction() {
+    const c = new Code(3), o = this.o, depth = c.local(I32), stamp = c.local(I32);
+    c.i32(o.depth).load32().tee(depth).i32(o.waitingSize).op("i32ge_u").if(false).i32(1).op("return").end();
+    c.get(depth).i32(3).op("i32shl").get(1).store(8, o.waiting);
+    c.i32(o.depth).get(depth).i32(1).op("i32add").store32();
+    c.i32(o.linkStamp).load32().set(stamp);
+    c.get(0).if(true).get(0).call(LINK).else().i32(0).call(JUMP).end();
+    c.i32(o.depth).get(depth).store32();
+    c.i32(o.rip).load(8).get(1).op("i64ne");
+    c.i32(o.asyncEvent).load32().i32(o.linkStamp).load32().get(stamp).op("i32xor").op("i32or");
+    c.i32(o.mode).load32().get(2).op("i32xor").op("i32or").i32(o.alignMask).load32().op("i32or").op("i32or");
+    c.i32(o.icount).load32().i32(o.lastSync).load32().op("i32sub").i32(o.countdown).load32().op("i32ge_u").op("i32or");
+    return c;
+  }
+  shared() { return [this.stepFunction(), this.linkFunction(), this.jumpFunction(), this.callFunction()]; }
 }
 module.exports = { Jit, Code, buildModule, classify, environment, COUNTERS };
