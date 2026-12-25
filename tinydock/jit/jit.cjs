@@ -189,7 +189,8 @@ function environment(M, { count = false } = {}) {
   if (count) { o.stepsOf = M._malloc(names.length * 8) >>> 0; new Uint8Array(M.wasmMemory.buffer, o.stepsOf, names.length * 8).fill(0); }
   return { o, names };
 }
-const COUNTERS = ["entries", "instructions", "steps", "fills", "leaves", "exitLink", "exitPlain", "exitHandler", "exitTurn", "callOut", "callBack", "retBack"];
+const SPAN = 240; // bytes that one check can cover, at most 255 (td_jit_place)
+const COUNTERS = ["entries", "instructions", "steps", "fills", "leaves", "groups", "grouped", "alone", "exitLink", "exitPlain", "exitHandler", "exitTurn", "callOut", "callBack", "retBack"];
 
 class Jit {
   // env: o (addresses in the emulator, see environment()) and names of opcodes.
@@ -401,6 +402,16 @@ class Jit {
   }
 
   generate(pAddr, mode) {
+    // Twice: the first time finds which accesses to memory one check can cover.
+    const { next, stepped } = this, fills = this.fills?.length ?? 0;
+    this.spans = undefined;
+    const first = this.region(pAddr, mode);
+    if (!first || !this.found.some(g => g.uses > 1)) return first;
+    this.next = next; this.stepped = stepped; this.fills.length = fills; this.spans = this.found;
+    return this.region(pAddr, mode);
+  }
+  region(pAddr, mode) {
+    this.found = [];
     this.mode = mode; // BX_FETCH_MODE_*
     const r = this.discover(pAddr, mode);
     if (!r) return null;
@@ -596,15 +607,55 @@ class Jit {
       if (aligned) c.get(L.ea).op("wrap").i32(size - 1).op("i32and").op("i32eqz").op("i32and");
       return c;
     };
-    // Where the operand at L.ea is, in L.host. All that can fail in an instruction is
+    // Values of registers, as far as they are known: number of an unknown value
+    // and what was added to it. Accesses with the same value and near each other
+    // are a group. The first checks the range of all, up to SPAN bytes, and
+    // keeps its place in memory. A write needs a group that began with one: only
+    // then is it sure that the page is written.
+    let values = {}, groups = new Map(), unknown = 0;
+    const valueOf = n => values[n] ??= [++unknown, 0];
+    const forget = () => { values = {}; groups = new Map(); };
+    const changed = i => { // after instruction i
+      if (i.k === "other") { forget(); return; }
+      const def = this.effects(i).def, added = [];
+      if (["push", "pushm", "call", "calli"].includes(i.k)) added.push([4, -8]);
+      else if (i.k === "pop" && i.dst !== 4) added.push([4, 8]);
+      else if (i.k === "alu" && i.reg && i.form === "I" && i.size === 8 && (i.op === "ADD" || i.op === "SUB")) added.push([i.dst, i.op === "ADD" ? i.id : -i.id]);
+      const kept = added.map(([n, d]) => { const [v, a] = valueOf(n); return [n, [v, a + d]]; });
+      for (let n = 0; n < 16; n++) if (def & 1 << n) delete values[n];
+      for (const [n, v] of kept) values[n] = v;
+    };
+    // Where the operand of i is, in L.host. All that can fail in an instruction is
     // here, before it changes anything: then the interpreter runs all of it.
     const place = (i, size, write, aligned) => {
-      lookup(size, write, aligned).if(true, I32);
-      c.get(L.e).load(4, o.tlb + o.tlbHost).get(L.ea).i64(4095).op("i64and").op("i64or").op("wrap");
-      c.else(); counted("fills");
-      c.get(L.ea).i32(size | (write ? 256 : 0) | (aligned ? 512 : 0)).call(PLACE).tee(L.host).op("i32eqz").if(false); leaveAt(i.real ?? i); c.end();
+      const rip = ripBase(i.base), b = rip ? [-1, i.groupEnd] : i.base < 16 ? valueOf(i.base) : [-2, 0], x = i.index !== 4 && i.index < 16 ? valueOf(i.index) : [-3, 0];
+      const key = [b[0], x[0], x[0] < 0 ? 0 : i.scale, i.seg === 4 || i.seg === 5 ? i.seg : 0].join(), at = b[1] + i.disp + x[1] * 2 ** i.scale;
+      let g = groups.get(key), fresh = false;
+      if (!g || write && !g.write || Math.max(g.max, at + size) - Math.min(g.min, at) > SPAN) {
+        groups.set(key, g = { min: at, max: at + size, write: !!write, uses: 0, n: this.found.length }); this.found.push(g); fresh = true;
+      }
+      g.min = Math.min(g.min, at); g.max = Math.max(g.max, at + size); g.uses++;
+      const all = this.spans?.[g.n], how = size | (write ? 256 : 0) | (aligned ? 512 : 0);
+      if (!all || all.uses === 1) {
+        address(i).set(L.ea);
+        lookup(size, write, aligned).if(true, I32); hit();
+        c.else(); counted("fills");
+        c.get(L.ea).i32(how).call(PLACE).tee(L.host).op("i32eqz").if(false); leaveAt(i.real ?? i); c.end();
+        c.get(L.host).end().set(L.host);
+        return;
+      }
+      if (fresh) {
+        g.host = c.local(I32); counted("groups");
+        address(i); if (all.min !== at) c.i64(all.min - at).op("i64add"); c.set(L.ea);
+        lookup(all.max - all.min, write).if(true, I32); hit();
+        c.else(); counted("fills"); c.get(L.ea).i32(all.max - all.min | (write ? 256 : 0)).call(PLACE).end().set(g.host);
+      } else counted("grouped");
+      c.get(g.host); if (aligned) c.op("i32eqz").get(g.host).i32(at - all.min).op("i32add").i32(size - 1).op("i32and").op("i32or").op("i32eqz");
+      c.if(true, I32); c.get(g.host); if (at !== all.min) c.i32(at - all.min).op("i32add");
+      c.else(); counted("alone"); address(i).i32(how).call(PLACE).tee(L.host).op("i32eqz").if(false); leaveAt(i.real ?? i); c.end();
       c.get(L.host).end().set(L.host);
     };
+    const hit = () => c.get(L.e).load(4, o.tlb + o.tlbHost).get(L.ea).i64(4095).op("i64and").op("i64or").op("wrap");
     const host = () => c.get(L.host);
     const high = (i, n) => !i.ext && (n & 4) !== 0; // AH, CH, DH, BH
     const readReg = (i, n, size) => { // zero-extended i64
@@ -743,14 +794,12 @@ class Jit {
     const canDo = i => i.k !== "other";
     const memory = (i, size, write, fast, aligned) => {
       need(this.effects(i).use);
-      address(i).set(L.ea);
       place(i, size, write, aligned);
       fast();
     };
     const loadValue = (i, size) => {
       const value = temp(I64);
       need(this.effects(i.real ?? i).use);
-      address(i).set(L.ea);
       place(i, size, false);
       host().load(size).set(value);
       return value;
@@ -1047,8 +1096,7 @@ class Jit {
     };
     // Push the return address of a call.
     const pushReturn = i => {
-      address(stackSlot(i, -8)).set(L.ea);
-      place(i, 8, true);
+      place(stackSlot(i, -8), 8, true);
       host(); ripAt(i.end)().store(8);
       c.get(R(4)).i64(8).op("i64sub").set(R(4));
       have |= 16; dirty |= 16;
@@ -1063,7 +1111,7 @@ class Jit {
       counted("callBack");
       c.i32(1).i32(o.userPl).load8().op("i32shl").set(L.access);
       limit();
-      vhave = new Set(); vdirty = new Set(); have = 0; dirty = 0; flags = { k: "mem" };
+      vhave = new Set(); vdirty = new Set(); have = 0; dirty = 0; flags = { k: "mem" }; forget();
       c.i32(0).set(L.n); live = true; since = 0;
     };
     const goBack = to => {
@@ -1097,7 +1145,7 @@ class Jit {
     const body = b => {
       if (!b.inline) {
         have = b.have; dirty = b.dirty; since = 0; live = true;
-        vhave = new Set(); vdirty = new Set();
+        vhave = new Set(); vdirty = new Set(); forget();
         flags = { k: writesFlags ? "local" : "mem" };
       }
       for (const i of b.code) {
@@ -1106,9 +1154,9 @@ class Jit {
           since++;
           condition(i.cc);
           { const a = inside(b, i.target), z = inside(b, i.end); c.if(a === z ? undefined : a); }
-          const saved = [have, dirty, since, live, flags, new Set(vhave), new Set(vdirty)];
+          const saved = [have, dirty, since, live, flags, new Set(vhave), new Set(vdirty), { ...values }, new Map(groups)];
           branch(b, i.target, i);
-          c.end(); [have, dirty, since, live, flags, vhave, vdirty] = saved;
+          c.end(); [have, dirty, since, live, flags, vhave, vdirty, values, groups] = saved;
           branch(b, i.end);
           return;
         }
@@ -1121,6 +1169,7 @@ class Jit {
           if (v !== undefined) { canonical(v).op("i32eqz").if(false); leaveAt(i); c.end(); }
           if (i.k === "ret") { c.get(R(4)).i64(8 + (i.id & 0xffff)).op("i64add").set(R(4)); have |= 16; dirty |= 16; }
           else if (i.k !== "jmpi") pushReturn(i);
+          changed(i);
           since++;
           const to = i.k === "call" ? ripAt(i.target) : () => c.get(v);
           if (i.out && inside(b, i.end)) { callOut(i, to); branch(b, i.end); }
@@ -1130,7 +1179,7 @@ class Jit {
           return;
         }
         if (last && !b.succ.length) { handOver(i); return; } // ends the trace
-        instruction(i); since++;
+        instruction(i); since++; changed(i);
       }
       branch(b, b.succ[0]);
     };
