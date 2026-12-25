@@ -99,6 +99,7 @@ class Driver {
       if (!on || this.detached) this.M._td_jit_attach_all(on ? 1 : 0);
       this.detached = !on;
     }
+    this.M._td_jit_set_running(on ? 1 : 0);
     this.M._td_jit_set_eager(eager);
   }
   // Starts with the first request: until then a VM has no need for it.
@@ -315,7 +316,7 @@ class Driver {
     if (this.detached) this.M._td_jit_attach_all(1);
     this.on = false; this.drop();
     for (const m of [...this.modules]) this.free(m);
-    this.M._td_jit_set_eager(0); this.M._td_jit_clear();
+    this.M._td_jit_set_eager(0); this.M._td_jit_set_running(0); this.M._td_jit_clear();
   }
   report() {
     const v = new DataView(this.memory.buffer), counts = {}, { counters, icount } = this.env.o;

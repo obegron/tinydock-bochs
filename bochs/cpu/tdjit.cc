@@ -18,6 +18,7 @@ Bit8u td_jit_pages[TD_JIT_PAGES];
 Bit32u td_jit_first_function = 0xffffffff;
 Bit32u td_jit_flushes;
 static bool td_jit_enabled = true;
+bool td_jit_running;
 extern void flushICaches(void);
 
 struct TdRegion {
@@ -73,6 +74,7 @@ static int td_jit_eager = 0;
 #define TD_JIT_HIGH(pAddr) ((Bit32u) ((pAddr) >> 32) | BX_CPU_THIS_PTR fetchModeMask << 8)
 EM_JS(void, td_jit_translate, (Bit32u low, Bit32u high), { Module.tdJitTranslate(low >>> 0, high >>> 0); });
 extern "C" EMSCRIPTEN_KEEPALIVE void td_jit_set_eager(int level) { td_jit_eager = level; }
+extern "C" EMSCRIPTEN_KEEPALIVE void td_jit_set_running(int on) { td_jit_running = on; }
 
 static void decoded(bxICacheEntry_c *entry, const Bit8u *page);
 // A trace was decoded. page is the host address of its page.
