@@ -57,6 +57,11 @@ interpreter's own handlers.
   `cpu_loop` as before. A region goes on behind a call only while it has at most
   60 instructions: what follows is often cold, and larger ones cost more CPU to
   compile than they saved.
+- Accesses with the same registers and near each other share one check of the
+  TLB, for the range of all of them. `values` in `jit.cjs` follows what is added
+  to a register, also by push, pop and call. A write joins only a group that
+  began with a write. If the check of the range fails, each access asks for
+  itself.
 - An access to memory that misses the TLB asks `td_jit_place` for the host
   address. That fills the TLB, or returns 0 when the interpreter has to run the
   instruction: faults, two pages, devices, changes of code. Then the region is
