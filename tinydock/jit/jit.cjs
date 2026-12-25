@@ -196,7 +196,7 @@ class Jit {
   // Each module has memory of its own: a mark that it was used, then copies. block: its
   // address, or 0 if other VMs can get the module: then it is an import. next:
   // the first free place in it.
-  constructor(env, { maxInstructions = 400, skip = [], calls = true } = {}) {
+  constructor(env, { maxInstructions = 400, skip = [], calls = 60 } = {}) {
     this.skip = new Set(skip);
     this.o = env.o; this.names = env.names; this.counters = env.o.counters;
     this.max = maxInstructions; this.kinds = [];
@@ -299,8 +299,9 @@ class Jit {
         i.last = false;
         instrs.set(off, i);
         if (/^(J|LOOP|CALL|RET)/.test(i.name) && i.k === "other") i.ends = true;
-        // A call to elsewhere is a call of WebAssembly, and goes on behind it.
-        i.out = this.calls && (i.k === "calli" || i.k === "call" && (i.groupEnd + i.id < 0 || i.groupEnd + i.id >= 4096));
+        // A call to elsewhere is a call of WebAssembly, and goes on behind it. Not
+        // in a large region: what follows is often cold, and has to be compiled.
+        i.out = instrs.size <= this.calls && (i.k === "calli" || i.k === "call" && (i.groupEnd + i.id < 0 || i.groupEnd + i.id >= 4096));
         if (i.out) { leaders.add(i.end); queue.push(i.end); if (i.k === "call") i.target = i.groupEnd + i.id; break; }
         if (i.k === "ret" || i.k === "calli" || i.k === "jmpi") { i.ends = true; break; }
         if (i.k === "jcc" || i.k === "jmp" || i.k === "call") {
