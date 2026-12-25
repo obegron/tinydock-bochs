@@ -10,7 +10,8 @@ const { describe, V } = require("./vector.cjs");
 const LAYOUT = ["regs", "rip", "prevRip", "icount", "lastSync", "asyncEvent", "flagResult", "flagAux", "tlb",
   "alignMask", "userPl", "entries", "pool", "mode", "fsBase", "gsBase", "countdown", "stamps",
   "tlbSize", "tlbCount", "tlbPpf", "tlbHost", "tlbAccess", "instrSize", "entrySize", "entryCount",
-  "inserted", "countdownSize", "poolCount", "pageBias", "pageAddr", "xmm", "linkStamp", "jumps", "jumpCount", "crc", "features"];
+  "inserted", "countdownSize", "poolCount", "pageBias", "pageAddr", "xmm", "linkStamp", "jumps", "jumpCount", "crc", "features",
+  "depth", "waiting", "waitingSize"];
 
 // ---- WebAssembly encoding
 const I32 = 0x7f, I64 = 0x7e, V128 = 0x7b, VOID = 0x40;
@@ -88,11 +89,11 @@ const text = s => [s.length, ...Buffer.from(s)];
 const vector = items => { const n = []; uleb(n, items.length); return n.concat(...items); };
 
 // Function indices: imports, then what all regions of a module share, then the regions.
-const SLOW_LINK = 0, READ = 1, SLOW_JUMP = 2, STEP = 3, LINK = 4, JUMP = 5, REGIONS = 6, T_HANDLER = 0, T_STEP = 1, T_READ = 2;
+const SLOW_LINK = 0, READ = 1, SLOW_JUMP = 2, STEP = 3, LINK = 4, JUMP = 5, CALL = 6, REGIONS = 7, T_HANDLER = 0, T_STEP = 1, T_READ = 2, T_CALL = 3;
 function buildModule(functions, shared) {
   const all = [...shared, ...functions], bodies = all.map(f => { const b = f.bytes(), n = []; uleb(n, b.length); return n.concat(b); });
   return Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-    ...section(1, vector([[0x60, 1, I32, 0], [0x60, 5, I64, I64, I32, I32, I32, 1, I32], [0x60, 3, I32, I64, I32, 1, I64]])),
+    ...section(1, vector([[0x60, 1, I32, 0], [0x60, 5, I64, I64, I32, I32, I32, 1, I32], [0x60, 3, I32, I64, I32, 1, I64], [0x60, 3, I32, I64, I32, 1, I32]])),
     ...section(2, vector([
       [...text("e"), ...text("m"), 2, 1, 0, ...[0x80, 0x80, 4]].flat(),
       [...text("e"), ...text("t"), 1, 0x70, 0, 0],
@@ -100,7 +101,7 @@ function buildModule(functions, shared) {
       [...text("e"), ...text("link"), 0, T_HANDLER],
       [...text("e"), ...text("read"), 0, T_READ],
       [...text("e"), ...text("dispatch"), 0, T_HANDLER]])),
-    ...section(3, vector([[T_STEP], [T_HANDLER], [T_HANDLER], ...functions.map(() => [T_HANDLER])])),
+    ...section(3, vector([[T_STEP], [T_HANDLER], [T_HANDLER], [T_CALL], ...functions.map(() => [T_HANDLER])])),
     ...section(7, vector(functions.map((_, n) => { const i = []; uleb(i, n + REGIONS); return [...text("f" + n), 0, ...i]; }))),
     ...section(0, [...text("metadata.code.branch_hint"), ...vector(all.flatMap((f, n) => f.hints.length ? [f.hintBytes(n + STEP)] : []))]),
     ...section(10, vector(bodies))]);
@@ -179,7 +180,7 @@ function environment(M, { count = false } = {}) {
   o.counters = 0;
   if (count) { o.counters = M._malloc(COUNTERS.length * 8) >>> 0; new Uint8Array(M.wasmMemory.buffer, o.counters, COUNTERS.length * 8).fill(0); }
   const heap = new Uint8Array(M.wasmMemory.buffer), flow = M._td_jit_flow() >>> 0;
-  const kinds = { jcc: 1, jmp: 2, call: 3, ret: 4, calli: 4, jmpi: 4 };
+  const kinds = { jcc: 1, jmp: 2, call: 3, ret: 4, calli: 5, jmpi: 4 };
   for (let op = 0; ; op++) {
     let p = M._td_jit_opcode(op) >>> 0, s = ""; if (!p) break;
     while (heap[p]) s += String.fromCharCode(heap[p++]);
@@ -188,19 +189,19 @@ function environment(M, { count = false } = {}) {
   if (count) { o.stepsOf = M._malloc(names.length * 8) >>> 0; new Uint8Array(M.wasmMemory.buffer, o.stepsOf, names.length * 8).fill(0); }
   return { o, names };
 }
-const COUNTERS = ["entries", "instructions", "steps", "slowReads", "exitLink", "exitPlain", "exitHandler", "exitTurn"];
+const COUNTERS = ["entries", "instructions", "steps", "slowReads", "exitLink", "exitPlain", "exitHandler", "exitTurn", "callOut", "callBack", "retBack"];
 
 class Jit {
   // env: o (addresses in the emulator, see environment()) and names of opcodes.
   // Each module has memory of its own: a mark that it was used, then copies. block: its
   // address, or 0 if other VMs can get the module: then it is an import. next:
   // the first free place in it.
-  constructor(env, { maxInstructions = 400, skip = [] } = {}) {
+  constructor(env, { maxInstructions = 400, skip = [], calls = true } = {}) {
     this.skip = new Set(skip);
     this.o = env.o; this.names = env.names; this.counters = env.o.counters;
     this.max = maxInstructions; this.kinds = [];
     this.block = 0; this.next = 0; this.end = 0;
-    this.stepped = 0;
+    this.stepped = 0; this.calls = calls;
   }
   // The region that td_jit_collect() copied.
   load(data) {
@@ -298,6 +299,9 @@ class Jit {
         i.last = false;
         instrs.set(off, i);
         if (/^(J|LOOP|CALL|RET)/.test(i.name) && i.k === "other") i.ends = true;
+        // A call to elsewhere is a call of WebAssembly, and goes on behind it.
+        i.out = this.calls && (i.k === "calli" || i.k === "call" && (i.groupEnd + i.id < 0 || i.groupEnd + i.id >= 4096));
+        if (i.out) { leaders.add(i.end); queue.push(i.end); if (i.k === "call") i.target = i.groupEnd + i.id; break; }
         if (i.k === "ret" || i.k === "calli" || i.k === "jmpi") { i.ends = true; break; }
         if (i.k === "jcc" || i.k === "jmp" || i.k === "call") {
           i.target = i.groupEnd + i.id;
@@ -320,6 +324,7 @@ class Jit {
       for (let off = l; ;) {
         const i = instrs.get(off);
         b.code.push(i); off = i.end;
+        if (i.out) { b.succ = [i.end]; break; }
         if (i.k === "jcc") { b.succ = [i.target, i.end]; break; }
         if (i.k === "jmp" || i.k === "call") { b.succ = [i.target]; break; }
         if (i.ends || (i.last && this.endsTrace(i))) break;
@@ -1051,6 +1056,27 @@ class Jit {
       have |= 16; dirty |= 16;
     };
 
+    // The call i as a call of WebAssembly, see callFunction(). It goes on behind it.
+    const callOut = (i, to) => {
+      const direct = i.k === "call";
+      spill(); setRip(to); setPrevious(to); count(); counted("callOut");
+      if (direct) { i.linked = true; c.own(copyOf(i)); } else c.i32(0);
+      ripAt(i.end)(); c.i32(this.mode).call(CALL).if(false).op("return").end();
+      counted("callBack");
+      c.i32(1).i32(o.userPl).load8().op("i32shl").set(L.access);
+      limit();
+      vhave = new Set(); vdirty = new Set(); have = 0; dirty = 0; flags = { k: "mem" };
+      c.i32(0).set(L.n); live = true; since = 0;
+    };
+    const goBack = to => {
+      const depth = temp(I32);
+      spill(); setRip(to); setPrevious(to); count();
+      c.i32(o.depth).load32().tee(depth).if();
+      c.get(depth).i32(3).op("i32shl").load(8, o.waiting - 8); to(); c.op("i64eq").if(true); counted("retBack"); c.op("return").end();
+      c.end();
+      counted("exitHandler"); c.i32(0).returnCall(JUMP);
+    };
+
     // ---- the control flow
     const labels = new Map();
     const inside = (b, t) => r.blocks.has(t) && !b.cut?.has(t);
@@ -1098,7 +1124,11 @@ class Jit {
           if (i.k === "ret") { c.get(R(4)).i64(8 + (i.id & 0xffff)).op("i64add").set(R(4)); have |= 16; dirty |= 16; }
           else if (i.k !== "jmpi") pushReturn(i);
           since++;
-          if (i.k === "call") branch(b, i.target, i); else leaveTo(() => c.get(v), "exitHandler");
+          const to = i.k === "call" ? ripAt(i.target) : () => c.get(v);
+          if (i.out && inside(b, i.end)) { callOut(i, to); branch(b, i.end); }
+          else if (i.k === "call") branch(b, i.target, i);
+          else if (i.k === "ret") goBack(to);
+          else leaveTo(to, "exitHandler");
           return;
         }
         if (last && !b.succ.length) { handOver(i); return; } // ends the trace
@@ -1208,6 +1238,7 @@ class Jit {
   // before a loop that uses it.
   placeRegisters(r) {
     const after = (i, dirty, have) => {
+      if (i.out) return [0, 0];
       if (i.k === "other") return [0, LEAVES_STATE.test(i.name) ? have : 0];
       const { use, def } = this.effects(i);
       return [dirty | def, have | use | def];
@@ -1292,6 +1323,25 @@ class Jit {
     c.i32(0).returnCall(SLOW_JUMP);
     return c;
   }
-  shared() { return [this.stepFunction(), this.linkFunction(), this.jumpFunction()]; }
+  // call(i or 0, end, mode): what runs from RIP on, up to the RET that goes to end,
+  // see goBack(). i keeps the link; 0: by the table. Leaves 0 when the caller may go
+  // on at end. Else all calls that wait return to the interpreter's loop: something
+  // came back for another reason (an event, a store to code, too many links), or the
+  // code behind the call may no longer be the same: TLB flush, mode, alignment check.
+  callFunction() {
+    const c = new Code(3), o = this.o, depth = c.local(I32), stamp = c.local(I32);
+    c.i32(o.depth).load32().tee(depth).i32(o.waitingSize).op("i32ge_u").if(false).i32(1).op("return").end();
+    c.get(depth).i32(3).op("i32shl").get(1).store(8, o.waiting);
+    c.i32(o.depth).get(depth).i32(1).op("i32add").store32();
+    c.i32(o.linkStamp).load32().set(stamp);
+    c.get(0).if(true).get(0).call(LINK).else().i32(0).call(JUMP).end();
+    c.i32(o.depth).get(depth).store32();
+    c.i32(o.rip).load(8).get(1).op("i64ne");
+    c.i32(o.asyncEvent).load32().i32(o.linkStamp).load32().get(stamp).op("i32xor").op("i32or");
+    c.i32(o.mode).load32().get(2).op("i32xor").op("i32or").i32(o.alignMask).load32().op("i32or").op("i32or");
+    c.i32(o.icount).load32().i32(o.lastSync).load32().op("i32sub").i32(o.countdown).load32().op("i32ge_u").op("i32or");
+    return c;
+  }
+  shared() { return [this.stepFunction(), this.linkFunction(), this.jumpFunction(), this.callFunction()]; }
 }
 module.exports = { Jit, Code, buildModule, classify, environment, COUNTERS };

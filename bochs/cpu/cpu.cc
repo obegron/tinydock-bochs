@@ -161,6 +161,9 @@ int BX_CPU_C::cpu_loop(void)
       }
       RIP += i->ilen();
       // when handlers chaining is enabled this single call will execute entire trace
+#if TD_JIT
+      td_jit_depth = 0;
+#endif
       BX_CPU_CALL_METHOD(i->execute1, (i)); // might iterate repeat instruction
 
       BX_SYNC_TIME_IF_SINGLE_PROCESSOR(0);

@@ -61,6 +61,11 @@ static bool attach(TdRegion *r, bxICacheEntry_c *entry)
   return true;
 }
 
+// Calls that compiled code made as real calls and that still wait: where each
+// goes on. A RET to that place returns to it. cpu_loop() starts at 0 again.
+Bit32u td_jit_depth;
+static Bit64u waiting[32];
+
 // For tests: translate every trace when it is decoded. 1: user code, 2: all.
 static int td_jit_eager = 0;
 // A place in the code: an address below 1 TB in 40 bits, then the mode.
@@ -163,7 +168,8 @@ EMSCRIPTEN_KEEPALIVE void td_jit_dispatch(bxInstruction_c *i)
 //   instructions bxInstruction_c as decoded
 //   handlers     Bit32u each: the usual handler outside of a group
 //   page         4096 bytes of code
-// flow: per opcode 1 conditional jump, 2 jump, 3 call, 4 leaves the page's flow.
+// flow: per opcode 1 conditional jump, 2 jump, 3 call, 4 leaves the page's flow,
+// 5 indirect call. The code behind a call to another page belongs to the region.
 static const unsigned COLLECT = 640;
 static Bit8u flow[BX_IA_LAST + 1];
 static struct {
@@ -194,6 +200,7 @@ EMSCRIPTEN_KEEPALIVE void *td_jit_collect(double address, Bit32u mode, Bit32u ma
       if (i->getIaOpcode() == BX_INSERTED_OPCODE) break;
       unsigned group = i->ilen(), own = ((const Bit8u *) i)[21], next = offset + (own ? own : group), kind = flow[i->getIaOpcode()];
       if (next > 4096) break;
+      if (kind == 5 || (kind == 3 && (Bit32u) (offset + group + (Bit32s) i->Id()) >= 4096)) { QUEUE(next); break; }
       if (kind == 4) break;
       if (kind) QUEUE((Bit32u) (offset + group + (Bit32s) i->Id()));
       if (kind > 1) break;
@@ -299,7 +306,7 @@ EMSCRIPTEN_KEEPALIVE const char *td_jit_opcode(int op)
 // Where things are, in the order that jit.cjs names them.
 EMSCRIPTEN_KEEPALIVE Bit32u *td_jit_layout(void)
 {
-  static Bit32u t[40];
+  static Bit32u t[44];
   unsigned n = 0;
   BX_CPU_C *cpu = BX_CPU(0);
 #define AT(field) t[n++] = (Bit32u) (void *) &cpu->field
@@ -321,6 +328,7 @@ EMSCRIPTEN_KEEPALIVE Bit32u *td_jit_layout(void)
   Bit32u features = 0;
   for (Bit32u bits : cpu->ia_extensions_bitmask) features = (features ^ bits) * 0x01000193;
   t[n++] = features;
+  t[n++] = (Bit32u) &td_jit_depth; t[n++] = (Bit32u) &waiting[0]; t[n++] = sizeof(waiting) / sizeof(waiting[0]);
   return t;
 }
 }
