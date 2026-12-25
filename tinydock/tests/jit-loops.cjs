@@ -21,13 +21,15 @@ const decode = () => { const r = g(A.flagResult), x = g(A.flagAux); const c = Nu
 const encode = f => { p(A.flagResult, f.z ? 0n : 256n); p(A.flagAux, BigInt(f.s) | BigInt(f.a) << 3n | (f.p ? 0n : 256n) | BigInt(f.c) << 31n | BigInt(f.c ^ f.o) << 30n); };
 const cond = (cc, f) => { const n = cc[0] === "N", b = n ? cc.slice(1) : cc; const v = { O: f.o, B: f.c, Z: f.z, BE: f.c | f.z, S: f.s, P: f.p, L: f.s ^ f.o, LE: f.z | (f.s ^ f.o) }[b]; return !!v !== n; };
 // ---- the reference
+class Out extends Error {} // an address outside of the page
+const inPage = (o, z) => { if (!(o >= 0 && o + z <= 4096)) throw new Out("address of an operand"); };
 class Ref {
   constructor(prog) { this.prog = prog; this.r = Array(16).fill(0n); this.f = {}; this.x = Array(16).fill(0n); this.m = new Uint8Array(4096); this.mv = new DataView(this.m.buffer); this.rip = 0; this.n = 0; }
   rd(i, n, z) { return z === 1 && !i.ext && n & 4 ? this.r[n - 4] >> 8n & 255n : this.r[n] & mask(z); }
   wr(i, n, z, v) { v &= mask(z); if (z >= 4) this.r[n] = v; else if (z === 1 && !i.ext && n & 4) this.r[n - 4] = this.r[n - 4] & ~0xff00n | v << 8n; else this.r[n] = this.r[n] & ~mask(z) | v; }
   at(i) { return Number((this.r[i.base] + BigInt(i.disp) - LIN) & M64); }
-  ld(o, z) { let v = 0n; for (let k = z - 1; k >= 0; k--) v = v << 8n | BigInt(this.m[o + k]); return v; }
-  st(o, z, v) { for (let k = 0; k < z; k++) { this.m[o + k] = Number(v & 255n); v >>= 8n; } }
+  ld(o, z) { inPage(o, z); let v = 0n; for (let k = z - 1; k >= 0; k--) v = v << 8n | BigInt(this.m[o + k]); return v; }
+  st(o, z, v) { inPage(o, z); for (let k = 0; k < z; k++) { this.m[o + k] = Number(v & 255n); v >>= 8n; } }
   logic(v, z) { v &= mask(z); this.f = { c: 0, o: 0, a: 0, z: v ? 0 : 1, s: Number(v >> BigInt(z * 8 - 1)), p: par(v) }; }
   alu(op, z, a, b) {
     const m = mask(z), top = BigInt(z * 8 - 1); let r;
@@ -72,19 +74,27 @@ class Ref {
     else if (t === "vxor") this.x[i.dst] ^= this.x[i.src];
     else if (t === "vadd") { const a = this.x[i.dst], b = this.x[i.src]; this.x[i.dst] = (a + b & M64) | ((a >> 64n) + (b >> 64n) & M64) << 64n; }
     else if (t === "jcc") { if (cond(i.cc, this.f)) next = i.target; } else if (t === "jmp") next = i.target;
+    else if (t === "push") { const v = this.r[i.dst]; this.r[4] = this.r[4] - 8n; this.st(Number(this.r[4] - LIN), 8, v); }
+    else if (t === "pop") { const v = this.ld(Number(this.r[4] - LIN), 8); this.r[4] = this.r[4] + 8n; this.r[i.dst] = v; }
     else if (t === "clc") this.f.c = 0; else if (t === "keep" || t === "end" || t === "nop") {} else throw new Error("ref " + t);
     this.rip = next; this.n++; return i;
   }
 }
-// ---- random programs. r14: address of the data; r15 is another one; rsp untouched
+// ---- random programs. r14: address of the data. r15 and rsp move, in other parts
+// of the page. A loop can bring them to its end: that ends the program (Out).
 const S = { 1: "b", 2: "w", 4: "d", 8: "q" };
 function program() {
   const n = 6 + pick(40), list = [], one = () => {
     const reg = () => { const r = pick(8); return r === 4 ? 3 : r === 7 ? 9 : r; }, z = [1, 2, 4, 4, 8, 8][pick(6)], w = z >= 4 ? z : 8, X = S[z], W = S[w];
-    const i = { ext: pick(2) === 1, base: 14, disp: pick(AREA - 16), index: 4, scale: 0, dst: reg(), src: reg(), mem: pick(3) === 0 };
+    const far = pick(2); // by r15, which moves
+    const i = { ext: pick(2) === 1, base: far ? 15 : 14, disp: far ? pick(100) : pick(AREA - 16), index: 4, scale: 0, dst: reg(), src: reg(), mem: pick(3) === 0 };
     const breg = zz => { if (zz === 1) { i.dst = pick(4) + (i.ext ? 0 : pick(2) * 4); i.src = pick(4) + (i.ext ? 0 : pick(2) * 4); } };
     const m = extra => Object.assign(i, extra);
-    switch (pick(27)) {
+    switch (pick(31)) {
+      case 27: if (pick(2)) return m({ t: "mov", z: 8, name: "MOV_Op64_GqEq", memDst: false, mem: false, ext: true, dst: 15, src: 14 }); // falls through
+      case 28: { const op = pick(2) ? "ADD" : "SUB"; return m({ t: "alu", op, z: 8, name: `${op}_EqId`, memDst: true, mem: false, ext: true, dst: 15, imm: 1 + pick(24) }); }
+      case 29: return m({ t: "push", z: 8, name: "PUSH_Eq", mem: false });
+      case 30: return m({ t: "pop", z: 8, name: "POP_Eq", mem: false });
       case 0: case 1: case 2: { const op = ["ADD", "SUB", "AND", "OR", "XOR", "CMP", "TEST", "ADC", "SBB"][pick(z === 1 ? 7 : 9)]; breg(z); const form = pick(3);
         if (form === 0) return m({ t: "alu", op, z, name: `${op}_E${X}G${X}`, memDst: true });
         if (form === 1 && op !== "TEST") return m({ t: "alu", op, z, name: `${op}_G${X}E${X}`, memDst: false });
@@ -139,7 +149,7 @@ function pack(prog) {
 let ref, copies, jitErr = null, why = "", loopsSeen = 0;
 const tlbEntry = A.tlb + Number(LIN >> 12n & 1023n) * 32;
 const tlb = on => { p(tlbEntry, on ? LIN : M64); p(tlbEntry + 8, PPF); dv.setUint32(tlbEntry + 16, HOST, true); dv.setUint32(tlbEntry + 20, 0xf, true); };
-const stats = { checks: 0, places: 0, refused: 0, steps: 0, exits: 0, instructions: 0 };
+const stats = { checks: 0, places: 0, refused: 0, steps: 0, exits: 0, left: 0, instructions: 0 };
 function check(where, prev) {
   stats.checks++; const n = Number(g(A.icount) - 1000n);
   if (n < ref.n) throw new Error(`${where}: count went back: ${n} after ${ref.n}`);
@@ -149,7 +159,7 @@ function check(where, prev) {
   const f = decode(); for (const k of "cpazso") if (f[k] !== ref.f[k]) bad.push(`${k}f ${f[k]} want ${ref.f[k]}`);
   for (let r = 0; r < 4; r++) { const x = g(A.xmm + r * 32) | g(A.xmm + r * 32 + 8) << 64n; if (x !== ref.x[r]) bad.push(`xmm${r}`); }
   const rip = Number(g(prev ? A.prevRip : A.rip) - RIPBASE); if (rip !== ref.rip) bad.push(`rip ${rip} want ${ref.rip}`);
-  const m = new Uint8Array(mem.buffer, HOST, 256); for (let k = 0; k < 256; k++) if (m[k] !== ref.m[k]) { bad.push(`mem ${k}`); break; }
+  if (Buffer.compare(new Uint8Array(mem.buffer, HOST, 4096), ref.m)) { const m = new Uint8Array(mem.buffer, HOST, 4096); bad.push(`mem ${m.findIndex((x, k) => x !== ref.m[k])}`); }
   if (bad.length) throw new Error(`${where} at count ${n}: ${bad.join(", ")}`);
 }
 const toMem = () => { for (let r = 0; r < 16; r++) p(A.regs + r * 8, ref.r[r]); encode(ref.f); for (let r = 0; r < 4; r++) { p(A.xmm + r * 32, ref.x[r]); p(A.xmm + r * 32 + 8, ref.x[r] >> 64n); } new Uint8Array(mem.buffer, HOST, 4096).set(ref.m); };
@@ -157,7 +167,7 @@ const handler = copy => { stats.steps++; check("handler", true); const i = copie
   toMem(); p(A.rip, RIPBASE + BigInt(ref.rip)); p(A.prevRip, RIPBASE + BigInt(ref.rip)); p(A.icount, g(A.icount) + 1n); if (i.t === "end") dv.setUint32(A.asyncEvent, 1, true); else tlb(pick(3)); };
 // Where the operand at la is, or 0: the region is left before the instruction then,
 // and the check after it compares all registers, flags and memory.
-const place = (la, how) => { stats.places++; const o = Number(BigInt.asUintN(64, la) - LIN); if (!(o >= 0 && o + (how & 255) <= 256)) throw new Error("address of an operand"); tlb(pick(3)); if (pick(8)) return HOST + o; stats.refused++; return 0; };
+const place = (la, how) => { stats.places++; const o = Number(BigInt.asUintN(64, la) - LIN); tlb(pick(3)); if (o >= 0 && o + (how & 255) <= 4096 && pick(8)) return HOST + o; stats.refused++; return 0; };
 const leave = () => { stats.exits++; };
 // a module that turns the JS handler into one for the table
 const tramp = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,0x61,0x73,0x6d,1,0,0,0, 1,5,1,0x60,1,0x7f,0, 2,7,1,1,0x65,1,0x68,0,0, 3,2,1,0, 7,5,1,1,0x66,0,1, 10,8,1,6,0,0x20,0,0x10,0,0x0b])), { e: { h: handler } });
@@ -174,12 +184,15 @@ for (let k = 0; k < count; k++) {
   try { for (let run = 0; run < 6; run++) {
     ref = new Ref(prog.map); ref.rip = prog.start;
     for (let r = 0; r < 16; r++) ref.r[r] = pick(3) ? rnd() >> BigInt(pick(64)) : [0n, 1n, M64, 1n << 63n, 0x7fffffffn, 0x80000000n, 0xffffffffn, (1n << 63n) - 1n][pick(8)];
-    ref.r[14] = LIN; for (let r = 0; r < 4; r++) ref.x[r] = rnd() | rnd() << 64n; for (let b = 0; b < AREA + 16; b++) ref.m[b] = Number(rnd() >> 30n & 255n);
+    ref.r[14] = LIN; ref.r[15] = LIN + 1500n; ref.r[4] = LIN + 3000n; for (let r = 0; r < 4; r++) ref.x[r] = rnd() | rnd() << 64n; for (let b = 0; b < 4096; b += 8) ref.st(b, 8, rnd());
     ref.f = { c: pick(2), p: pick(2), a: pick(2), z: pick(2), s: pick(2), o: pick(2) }; toMem();
     p(A.icount, 1000n); p(A.lastSync, 1000n); dv.setUint32(A.countdown, 1 + pick(400), true); dv.setUint32(A.asyncEvent, 0, true); dv.setUint8(A.userPl, 1); dv.setUint32(A.alignMask, 0, true); dv.setUint32(A.linkStamp, 7, true); tlb(pick(3));
     const first = prog.list[0]; p(A.rip, RIPBASE + BigInt(first.off + first.len)); p(A.prevRip, RIPBASE + BigInt(first.off));
     inst.exports.f0(0); check("exit", false); stats.instructions += ref.n;
     const over = ref.n - dv.getUint32(A.countdown, true); if (over > 200) throw new Error("ran too long: " + over);
-  } } catch (e) { failures++; if (failures < 12) console.log("FAIL", process.argv[2], k, e.message, "\n  " + prog.list.map(i => `${i.n}@${i.off} ${i.name}${i.mem ? "[m]" : ""} ${i.dst},${i.src}${i.imm !== undefined ? " #" + i.imm : ""}${i.target !== undefined ? " ->" + prog.map.get(i.target).n : ""}`).join("; ").slice(0, 1500)); }
+  } } catch (e) {
+    // Right if the reference gets there too. It can be behind by a few instructions.
+    if (e instanceof Out) try { for (let n = 0; n < 5000; n++) ref.step(); } catch (e) { if (e instanceof Out) { stats.left++; continue; } }
+    failures++; if (failures < 12) console.log("FAIL", process.argv[2], k, e.message, "\n  " + prog.list.map(i => `${i.n}@${i.off} ${i.name}${i.mem ? "[m]" : ""} ${i.dst},${i.src}${i.imm !== undefined ? " #" + i.imm : ""}${i.target !== undefined ? " ->" + prog.map.get(i.target).n : ""}`).join("; ").slice(0, 1500)); }
 }
 console.log(JSON.stringify({ programs: count, failures, ...stats }));
