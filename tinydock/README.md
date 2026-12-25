@@ -231,7 +231,8 @@ each INVLPG drop them.
 
 Together these took 10% off the time of five tools of k3s started once each
 (20.1 to 18.2 s, two snapshots of each version, three runs per snapshot). A warm
-database job took the same time as before.
+database job took the same time as before, eight SQL files in restored VMs 3 to 4%
+less.
 
 After a change to any of this, run `stale.c` and `alias.c` in a guest, `stale.c`
 with `echo 4 > /proc/sys/vm/nr_hugepages` before it, and plant a bug to see that
