@@ -20,6 +20,7 @@ static int hot(fn f, int n) { int s = 0; for (int i = 0; i < n; i++) s = f(); re
 static sigjmp_buf jump; static void segv(int s) { siglongjmp(jump, 1); }
 // Data on both sides of code, in other parts of 128 bytes: at + 100, 330, and the number in the code at 180.
 static __attribute__((noinline)) void around(char *at, long value) { __asm__ volatile ("mov %1, 100(%0); mov %1, 330(%0); movl %k1, 181(%0)" :: "r" (at), "r" (value) : "memory"); }
+static __attribute__((noinline)) long read_first(char *at, long value) { long was; __asm__ volatile ("mov 100(%1), %0; movl %k2, 181(%1); mov %2, 100(%1)" : "=&r" (was) : "r" (at), "r" (value) : "memory"); return was; }
 #define RWX (PROT_READ | PROT_WRITE | PROT_EXEC)
 #define ANON (MAP_PRIVATE | MAP_ANONYMOUS)
 int main(int argc, char **argv) {
@@ -35,6 +36,8 @@ int main(int argc, char **argv) {
   for (int r = 0; r < rounds; r++) { // written together with data around it
     for (int k = 0; k < n; k++) around(A, r + k);
     CHECK(hot((fn) (B + 64), n), r + n - 1, "between data"); CHECK(*(long *) (A + 100) + *(long *) (A + 330), 2L * (r + n - 1), "data around code");
+    for (int k = 0; k < n; k++) read_first(A, r + k + 5);
+    CHECK(hot((fn) (B + 64), n), r + n + 4, "after a read"); CHECK(read_first(A, 0), r + n + 4, "data read first");
   }
   int fd = memfd_create("code", 0); if (ftruncate(fd, 8 * 4096)) return 2;
   char *w = mmap(0, 8 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
