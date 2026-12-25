@@ -51,6 +51,18 @@ interpreter's own handlers.
   The two functions for it are in each module (`linkFunction` and
   `jumpFunction` in `jit.cjs`) and make the same checks as `linkTrace` and
   `td_jit_dispatch`: keep them the same.
+- A call to another page is a call of WebAssembly (`callFunction` in `jit.cjs`),
+  and the return comes back behind it when the guest's return address is the
+  expected one. Otherwise, or after 32 calls inside each other, all goes through
+  `cpu_loop` as before. A region goes on behind a call only while it has at most
+  60 instructions: what follows is often cold, and larger ones cost more CPU to
+  compile than they saved.
+- An access to memory that misses the TLB asks `td_jit_place` for the host
+  address. That fills the TLB, or returns 0 when the interpreter has to run the
+  instruction: faults, two pages, devices, changes of code. Then the region is
+  left before the instruction, by one exit for all accesses. With an exit at each
+  access the code was larger and about 3% slower. The helper that returns an
+  address and the single exit are ideas from https://github.com/portlandhodl/v86_64.
 - Code is hot after 3 samples. Half of all samples are forgotten every 8 s.
   Without that, an idle k3s cluster translated about 70 regions a second forever
   and gained nothing: 97% of a core instead of 69%.
@@ -72,6 +84,9 @@ interpreter's own handlers.
   loops and compares them with a model, without a VM; 4,000 take 11 s. The C
   programs in `tests/` run in a guest: `stale.c` for code that changes, `alias.c`
   for one code page at two addresses, `blocks.c` for REP MOVS and REP STOS.
+- `tests/faults.c` compares registers, flags and memory with a real CPU when
+  instructions in hot code fault, and for unusual calls and returns, such as
+  `longjmp`, switched stacks and signals.
 - `tests/x87.c` compares all x87 instructions with a real CPU. The other checks do
   not cover them, and `0 % 60` was NaN in JavaScript up to v0.11.0: the compiler
   turned a call into a jump that it must not. `tests/tail-calls.sh` finds such
