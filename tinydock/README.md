@@ -286,7 +286,7 @@ its clock then moved in steps of 10 ms. Boot with
 `clock_gettime` then has a resolution of 1 ns and takes a third of the time.
 Timers still fire with the tick of 100 Hz. Without `highres=off nohz=off` a sleep
 of 1 ms takes 1.6 ms instead of 10, but the many more interrupts made 60 docker
-commands about 10% slower and MySQL's first start about 25%.
+commands about 10% slower.
 
 A guest with this clock does not need `_td_realtime_lag_usec()` when its time is
 set after a restore: its clock never lags, only its timers do.
