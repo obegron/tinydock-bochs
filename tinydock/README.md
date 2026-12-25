@@ -210,6 +210,34 @@ All traces are dropped when it is full. With the original 589,824 it held
 about 53,000 traces, and filled up 78 times in eight container starts.
 Native builds retain both original sizes.
 
+The index has one place per byte of code, so most lookups had to wait for
+memory. When a program starts, whose code hardly repeats, that was a large part
+of all time. Three things avoid it (`icache.h`, `icache.cc`):
+
+- `recent`, 512 KiB, holds the traces found last close together.
+- `starts` has one bit per address where a trace starts. While code is decoded,
+  each instruction asks for a trace at the next one, and nearly always there is
+  none.
+- INVLPG for a page without code no longer breaks the links between traces. In
+  five starts of k3s tools 74% of all breaks were such ones, with about 600
+  links to find again after each.
+
+A code page at two addresses is now noticed when the ITLB learns an address, not
+by a lookup in 8 MiB at each jump to another page (`td_code_learned`).
+
+`td_walks` in `paging.cc` keeps the three upper levels of recent page walks, as
+processors do. A TLB miss then reads one entry instead of four. All flushes and
+each INVLPG drop them.
+
+Together these took 10% off the time of five tools of k3s started once each
+(20.1 to 18.2 s, two snapshots of each version, three runs per snapshot). A warm
+database job took the same time as before, eight SQL files in restored VMs 3 to 4%
+less.
+
+After a change to any of this, run `stale.c` and `alias.c` in a guest, `stale.c`
+with `echo 4 > /proc/sys/vm/nr_hugepages` before it, and plant a bug to see that
+they find it.
+
 To compare the smaller cache or collect counters, build separate images.
 
 ```sh

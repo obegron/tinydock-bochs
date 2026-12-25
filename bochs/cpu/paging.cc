@@ -382,6 +382,24 @@ const Bit32u TLB_NoHostPtr = 0x800; /* set this bit when direct access is NOT al
 
 // ==============================================================
 
+// The page tables found last, like the paging-structure caches of a processor:
+// what the three levels above say of 2 MB of addresses, so that only the last
+// one has to be read. Each flush and each INVLPG drops all of them, and
+// entries that are not present are never kept.
+static struct TdWalk {
+  Bit64u area;     // address from bit 21
+  Bit64u pde;
+  const Bit8u *table; // host address of the page table, or NULL
+  Bit32u stamp;
+  Bit32u access;   // R/W and U/S of all three
+} td_walks[512];
+static Bit32u td_walks_stamp = 1;
+
+static void td_forget_walks(void)
+{
+  if (++td_walks_stamp == 0) { memset((void *) td_walks, 0, sizeof(td_walks)); td_walks_stamp = 1; }
+}
+
 void BX_CPU_C::TLB_flush(void)
 {
   INC_TLBFLUSH_STAT(tlbGlobalFlushes);
@@ -391,6 +409,7 @@ void BX_CPU_C::TLB_flush(void)
 
   BX_CPU_THIS_PTR DTLB.flush();
   BX_CPU_THIS_PTR ITLB.flush();
+  td_forget_walks();
 
 #if BX_SUPPORT_MONITOR_MWAIT
   // invalidating of the TLB might change translation for monitored page
@@ -401,7 +420,7 @@ void BX_CPU_C::TLB_flush(void)
   // break all links bewteen traces
   BX_CPU_THIS_PTR iCache.breakLinks();
 #if BX_SUPPORT_SMP == 0
-  td_code_flushes++;
+  td_code_flushed(true);
 #endif
 }
 
@@ -415,6 +434,7 @@ void BX_CPU_C::TLB_flushNonGlobal(void)
 
   BX_CPU_THIS_PTR DTLB.flushNonGlobal();
   BX_CPU_THIS_PTR ITLB.flushNonGlobal();
+  td_forget_walks();
 
 #if BX_SUPPORT_MONITOR_MWAIT
   // invalidating of the TLB might change translation for monitored page
@@ -425,7 +445,7 @@ void BX_CPU_C::TLB_flushNonGlobal(void)
   // break all links bewteen traces
   BX_CPU_THIS_PTR iCache.breakLinks();
 #if BX_SUPPORT_SMP == 0
-  td_code_flushes++;
+  td_code_flushed(false);
 #endif
 }
 #endif
@@ -438,6 +458,7 @@ void BX_CPU_C::TLB_invlpg(bx_address laddr)
   BX_DEBUG(("TLB_invlpg(0x" FMT_ADDRX "): invalidate TLB entry", laddr));
   BX_CPU_THIS_PTR DTLB.invlpg(laddr);
   BX_CPU_THIS_PTR ITLB.invlpg(laddr);
+  td_forget_walks();
 
 #if BX_SUPPORT_MONITOR_MWAIT
   // invalidating of the TLB entry might change translation for monitored
@@ -446,10 +467,10 @@ void BX_CPU_C::TLB_invlpg(bx_address laddr)
 #endif
 
   // break all links bewteen traces
-  BX_CPU_THIS_PTR iCache.breakLinks();
 #if BX_SUPPORT_SMP == 0
-  td_code_flushes++;
+  if (td_code_seen(laddr))
 #endif
+  BX_CPU_THIS_PTR iCache.breakLinks();
 }
 
 void BX_CPP_AttrRegparmN(1) BX_CPU_C::INVLPG(bxInstruction_c* i)
@@ -717,7 +738,26 @@ bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lp
   if (! BX_CPU_THIS_PTR efer.get_NXE())
     reserved |= PAGE_DIRECTORY_NX_BIT;
 
-  for (leaf = BX_LEVEL_PML4;; --leaf) {
+  int top = BX_LEVEL_PML4;
+  const Bit8u *table = NULL;
+  bool keep = BX_SMP_PROCESSORS == 1;
+#if BX_SUPPORT_VMX
+  if (BX_CPU_THIS_PTR in_vmx_guest) keep = false;
+#endif
+#if BX_SUPPORT_SVM
+  if (BX_CPU_THIS_PTR in_svm_guest) keep = false;
+#endif
+  TdWalk &walk = td_walks[((laddr >> 21) ^ (laddr >> 30)) & 511];
+  if (keep && walk.stamp == td_walks_stamp && walk.area == laddr >> 21) {
+    top = BX_LEVEL_PTE;
+    curr_entry = walk.pde;
+    ppf = curr_entry & BX_CONST64(0x000ffffffffff000);
+    combined_access = walk.access;
+    offset_mask >>= 27;
+    table = walk.table;
+  }
+
+  for (leaf = top;; --leaf) {
     entry_addr[leaf] = ppf + ((laddr >> (9 + 9*leaf)) & 0xff8);
 #if BX_SUPPORT_VMX >= 2
     if (BX_CPU_THIS_PTR in_vmx_guest) {
@@ -734,7 +774,10 @@ bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lp
 #if BX_SUPPORT_MEMTYPE
     entry_memtype[leaf] = resolve_memtype(memtype_by_mtrr(entry_addr[leaf]), memtype_by_pat(calculate_pcd_pwt((Bit32u) curr_entry)));
 #endif
-    access_read_physical(entry_addr[leaf], 8, &entry[leaf]);
+    if (table)
+      entry[leaf] = ReadHostQWordFromLittleEndian((Bit64u*) (table + (entry_addr[leaf] & 0xff8)));
+    else
+      access_read_physical(entry_addr[leaf], 8, &entry[leaf]);
     BX_NOTIFY_PHY_MEMORY_ACCESS(entry_addr[leaf], 8, entry_memtype[leaf], BX_READ, (BX_PTE_ACCESS + leaf), (Bit8u*)(&entry[leaf]));
 
     offset_mask >>= 9;
@@ -747,6 +790,8 @@ bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lp
     ppf = curr_entry & BX_CONST64(0x000ffffffffff000);
 
     if (leaf == BX_LEVEL_PTE) break;
+    // The walk that keeps it has to look at this bit itself.
+    if (curr_entry & PAGE_DIRECTORY_NX_BIT) keep = false;
 
     if (curr_entry & 0x80) {
       if (leaf > (BX_LEVEL_PDE + !!is_cpu_extension_supported(BX_ISA_1G_PAGES))) {
@@ -766,6 +811,7 @@ bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lp
 
     combined_access &= curr_entry; // U/S and R/W
   }
+  Bit32u upper_access = combined_access;
 
   bool isWrite = (rw & 1); // write or r-m-w
 
@@ -864,7 +910,16 @@ bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lp
 #endif
 
   // Update A/D bits if needed
-  update_access_dirty_PAE(entry_addr, entry, entry_memtype, BX_LEVEL_PML4, leaf, isWrite);
+  update_access_dirty_PAE(entry_addr, entry, entry_memtype, top, leaf, isWrite);
+
+  // Only now, when the accessed bits of all levels are set.
+  if (keep && top == BX_LEVEL_PML4 && leaf == BX_LEVEL_PTE) {
+    walk.area = laddr >> 21;
+    walk.pde = entry[BX_LEVEL_PDE];
+    walk.access = upper_access;
+    walk.table = (const Bit8u *) getHostMemAddr(PPFOf(entry_addr[BX_LEVEL_PTE]), BX_READ);
+    walk.stamp = td_walks_stamp;
+  }
 
   return (ppf | combined_access);
 }
@@ -2782,6 +2837,10 @@ bool BX_CPU_C::check_addr_in_tlb_buffers(const Bit8u *addr, const Bit8u *end)
         return true;
     }
   }
+
+  // The page tables found last are no reason to keep the memory in its place.
+  for (TdWalk &walk : td_walks)
+    if (walk.table >= addr && walk.table < end) walk.stamp = 0;
 
   return false;
 }

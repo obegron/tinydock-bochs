@@ -36,7 +36,62 @@
 bxPageWriteStampTable pageWriteStampTable;
 #if BX_SUPPORT_SMP == 0
 Bit64u td_code_at[1 << 20];
-Bit32u td_code_flushes;
+Bit32u td_code_flushes, td_code_twice;
+static Bit32u seen[2048];  // user pages, hashed
+// 1: a user page of more than 4 KB, and INVLPG is for all of it. 2: a global one,
+// which can outlive a flush.
+static Bit32u seenOther;
+static Bit32u seenHash(bx_address laddr) { return (Bit32u) ((laddr >> 12) ^ (laddr >> 28)) & 0xffff; }
+
+bool td_code_seen(bx_address laddr)
+{
+  Bit32u at = seenHash(laddr);
+  return laddr >> 47 || seenOther || (seen[at >> 5] >> (at & 31) & 1);
+}
+
+void td_code_flushed(bool all)
+{
+  td_code_flushes++;
+  if (all || td_code_twice == 1) td_code_twice = 0;
+  memset(seen, 0, sizeof(seen));
+  seenOther &= all ? 0 : 2;
+}
+
+static Bit64u &codeAt(bx_address laddr, bx_phy_address ppf, Bit32u flushes, Bit64u *now)
+{
+  *now = (((Bit64u) laddr >> 12) & BX_CONST64(0xfffffffff)) | (Bit64u) flushes << 36;
+  return td_code_at[bxPageWriteStampTable::hash(ppf)];
+}
+
+void td_code_learned(bx_address laddr, bx_phy_address ppf, const bx_TLB_entry *entry)
+{
+  bool global = entry->accessBits & TLB_GlobalPage;
+  if (laddr >> 47 == 0) {
+    Bit32u hash = seenHash(laddr);
+    seen[hash >> 5] |= 1 << (hash & 31);
+    seenOther |= (entry->lpf_mask > 0xfff) | global << 1;
+  }
+  Bit64u now, &at = codeAt(laddr, ppf, global ? TD_CODE_GLOBAL : td_code_flushes % TD_CODE_GLOBAL, &now);
+  if (at == now) return;
+  Bit32u then = at >> 36;
+  if ((at ^ now) << 28) {
+    // The other entry can still be there. at is 0 before the first one.
+    if (at != 0 && (then == TD_CODE_GLOBAL || then == td_code_flushes % TD_CODE_GLOBAL)) {
+      if (td_code_twice < 2) td_code_twice = then == TD_CODE_GLOBAL ? 2 : 1;
+      BX_CPU_THIS_PTR iCache.breakLinks();
+    }
+  }
+  else if (then == TD_CODE_GLOBAL) return;
+  at = now;
+}
+
+void td_code_entered(bx_address laddr, bx_phy_address ppf)
+{
+  Bit64u now, &at = codeAt(laddr, ppf, 0, &now);
+  if ((at ^ now) << 28 == 0) return;
+  BX_CPU_THIS_PTR iCache.breakLinks();
+  at = now | (at >> 36) << 36;
+}
 #endif
 
 extern int fetchDecode32(const Bit8u *fetchPtr, bool is_32, bxInstruction_c *i, unsigned remainingInPage);
@@ -106,12 +161,14 @@ bxICacheEntry_c* BX_CPU_C::serveICacheMiss(Bit32u eipBiased, bx_phy_address pAdd
 {
   bxICacheEntry_c *entry = BX_CPU_THIS_PTR iCache.get_entry(pAddr, BX_CPU_THIS_PTR fetchModeMask);
 
+  BX_CPU_THIS_PTR iCache.forget(entry);
   BX_CPU_THIS_PTR iCache.alloc_trace(entry);
 
   // Cache miss. We weren't so lucky, but let's be optimistic - try to build
   // trace from incoming instruction bytes stream !
   entry->pAddr = pAddr;
   entry->traceMask = 0;
+  BX_CPU_THIS_PTR iCache.started(pAddr);
 
   unsigned remainingInPage = BX_CPU_THIS_PTR eipPageWindowSize - eipBiased;
   const Bit8u *fetchPtr = BX_CPU_THIS_PTR eipFetchPtr + eipBiased;
@@ -247,6 +304,7 @@ bxICacheEntry_c* BX_CPU_C::serveICacheMiss(Bit32u eipBiased, bx_phy_address pAdd
 
 bool BX_CPU_C::mergeTraces(bxICacheEntry_c *entry, bxInstruction_c *i, bx_phy_address pAddr)
 {
+  if (! BX_CPU_THIS_PTR iCache.canStart(pAddr)) return 0;
   bxICacheEntry_c *e = BX_CPU_THIS_PTR iCache.find_entry(pAddr, BX_CPU_THIS_PTR fetchModeMask);
 
   if (e != NULL)
