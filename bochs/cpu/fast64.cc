@@ -49,6 +49,8 @@
 
 #define BX_FAST BX_CPP_INLINE __attribute__((always_inline))
 #define BX_SLOW __attribute__((noinline))
+// Handlers with this also become the second half of a pair.
+#define BX_HALF __attribute__((always_inline))
 
 extern bxIAOpcodeTable BxOpcodesTable[];
 
@@ -121,13 +123,13 @@ BX_FAST void slow_write(unsigned seg, Bit64u laddr, Bit8u value) { BX_CPU_THIS_P
 
 // ---- the handlers. Op supplies what the instruction does.
 
-template <class Op, bool last> void group_reg(bxInstruction_c *i)
+template <class Op, bool last> BX_HALF void group_reg(bxInstruction_c *i)
 {
   Op::run(i);
   GROUP_NEXT(i, last);
 }
 
-template <class Op, bool indexed, bool last> void group_lea(bxInstruction_c *i)
+template <class Op, bool indexed, bool last> BX_HALF void group_lea(bxInstruction_c *i)
 {
   Op::run(i, group_address<indexed>(i));
   GROUP_NEXT(i, last);
@@ -143,7 +145,7 @@ template <class Op, bool indexed, bool last> BX_SLOW void group_load_slow(bxInst
   GROUP_NEXT(i, last);
 }
 
-template <class Op, bool indexed, bool last> void group_load(bxInstruction_c *i)
+template <class Op, bool indexed, bool last> BX_HALF void group_load(bxInstruction_c *i)
 {
   Bit64u laddr = group_address<indexed>(i);
   bx_TLB_entry *entry = group_lookup<typename Op::type>(laddr);
@@ -162,7 +164,7 @@ template <class Op, bool indexed, bool last> BX_SLOW void group_store_slow(bxIns
   GROUP_NEXT(i, last);
 }
 
-template <class Op, bool indexed, bool last> void group_store(bxInstruction_c *i)
+template <class Op, bool indexed, bool last> BX_HALF void group_store(bxInstruction_c *i)
 {
   Bit64u laddr = group_address<indexed>(i);
   bx_TLB_entry *entry = group_lookup<typename Op::type>(laddr);
@@ -202,7 +204,7 @@ template <bool last> BX_SLOW void group_push_slow(bxInstruction_c *i)
   GROUP_NEXT(i, last);
 }
 
-template <bool last> void group_push(bxInstruction_c *i)
+template <bool last> BX_HALF void group_push(bxInstruction_c *i)
 {
   Bit64u *host = group_stack(RSP - 8);
   if (host == NULL || group_stack_has_code()) {
@@ -221,7 +223,7 @@ template <bool last> BX_SLOW void group_pop_slow(bxInstruction_c *i)
   GROUP_NEXT(i, last);
 }
 
-template <bool last> void group_pop(bxInstruction_c *i)
+template <bool last> BX_HALF void group_pop(bxInstruction_c *i)
 {
   Bit64u *host = group_stack(RSP);
   if (host == NULL) {
@@ -242,7 +244,7 @@ BX_SLOW void group_branch_fault(bxInstruction_c *i)
   BX_CPU_THIS_PTR exception(BX_GP_EXCEPTION, 0);
 }
 
-template <class Op, bool last> void group_branch(bxInstruction_c *i)
+template <class Op, bool last> BX_HALF void group_branch(bxInstruction_c *i)
 {
   if (Op::taken()) {
     Bit64u target = RIP + (Bit64s)(Bit32s) i->Id();
@@ -276,7 +278,7 @@ BX_FAST bool group_shadow_stack(void)
 #endif
 }
 
-void group_call(bxInstruction_c *i)
+BX_HALF void group_call(bxInstruction_c *i)
 {
   Bit64u *host = group_stack(RSP - 8);
   Bit64u target = RIP + (Bit64s)(Bit32s) i->Id();
@@ -291,7 +293,7 @@ void group_call(bxInstruction_c *i)
 #endif
 }
 
-void group_ret(bxInstruction_c *i)
+BX_HALF void group_ret(bxInstruction_c *i)
 {
   Bit64u *host = group_stack(RSP);
   if (host == NULL || group_shadow_stack()) GROUP_USUAL(i, RETnear64_Iw);
@@ -420,6 +422,65 @@ GROUP_BRANCH(JLE_Jq, (BX_CPU_THIS_PTR get_ZF() || (BX_CPU_THIS_PTR getB_SF() != 
 GROUP_BRANCH(JNLE_Jq, (! BX_CPU_THIS_PTR get_ZF() && (BX_CPU_THIS_PTR getB_SF() == BX_CPU_THIS_PTR getB_OF())))
 GROUP_BRANCH(JMP_Jq, true)
 
+// ---- pairs
+//
+// Finding the handler of the next instruction costs more than most of them do,
+// above all in code that hardly repeats, where the processor cannot predict the
+// jump. So common neighbours share a handler: it does the first, and goes on
+// with the handler of the second, inlined. Only the first has the handler of
+// the pair. If it cannot finish, nothing has changed, and both run alone.
+
+// The first half: does the instruction, or returns false.
+template <class Op> BX_FAST bool half_reg(bxInstruction_c *i) { Op::run(i); return true; }
+template <class Op> BX_FAST bool half_lea(bxInstruction_c *i) { Op::run(i, group_address<false>(i)); return true; }
+
+template <class Op> BX_FAST bool half_load(bxInstruction_c *i)
+{
+  Bit64u laddr = group_address<false>(i);
+  bx_TLB_entry *entry = group_lookup<typename Op::type>(laddr);
+  if (entry == NULL || ! isReadOK(entry, USER_PL)) return false;
+  Op::use(i, host_read((const typename Op::type *) (entry->hostPageAddr | PAGE_OFFSET(laddr))));
+  return true;
+}
+
+template <class Op> BX_FAST bool half_store(bxInstruction_c *i)
+{
+  Bit64u laddr = group_address<false>(i);
+  bx_TLB_entry *entry = group_lookup<typename Op::type>(laddr);
+  if (entry == NULL || ! isWriteOK(entry, USER_PL) || pageWriteStampTable.getFineGranularityMapping(entry->ppf)) return false;
+  host_write((typename Op::type *) (entry->hostPageAddr | PAGE_OFFSET(laddr)), (typename Op::type) Op::value(i));
+  return true;
+}
+
+BX_FAST bool half_push(bxInstruction_c *i)
+{
+  Bit64u *host = group_stack(RSP - 8);
+  if (host == NULL || group_stack_has_code()) return false;
+  host_write(host, BX_READ_64BIT_REG(i->dst()));
+  RSP -= 8;
+  return true;
+}
+
+BX_FAST bool half_pop(bxInstruction_c *i)
+{
+  Bit64u *host = group_stack(RSP);
+  if (host == NULL) return false;
+  Bit64u value = host_read(host);
+  RSP += 8;
+  BX_WRITE_64BIT_REG(i->dst(), value);
+  return true;
+}
+
+template <bool (*half)(bxInstruction_c *), BxExecutePtr_tR alone, BxExecutePtr_tR second>
+void group_pair(bxInstruction_c *i)
+{
+  if (! half(i)) {
+    BX_HANDLER_TAIL return alone(i);
+  }
+  ++i;
+  BX_HANDLER_TAIL return second(i);
+}
+
 // ---- choosing the handlers
 
 struct GroupOp {
@@ -545,6 +606,114 @@ static const GroupOp groupOps[] = {
   OP_OTHER(RETnear64_Iw, NULL, &group_ret, 0),
 };
 
+struct GroupPair {
+  BxExecutePtr_tR first, second; // handlers of each alone, the second with last = false
+  BxExecutePtr_tR fast[2];       // [last]
+};
+
+#define REG(name) half_reg<group_##name>, &group_reg<group_##name, false>
+#define LEA(name) half_lea<group_##name>, &group_lea<group_##name, false, false>
+#define LOAD(name) half_load<group_##name>, &group_load<group_##name, false, false>
+#define STORE(name) half_store<group_##name>, &group_store<group_##name, false, false>
+#define PUSH half_push, &group_push<false>
+#define POP half_pop, &group_pop<false>
+
+template <bool (*half)(bxInstruction_c *), BxExecutePtr_tR alone, BxExecutePtr_tR second, BxExecutePtr_tR second_last>
+constexpr GroupPair pairOf(void)
+{
+  return { alone, second, { &group_pair<half, alone, second>, &group_pair<half, alone, second_last> } };
+}
+
+// for what ends a trace
+template <bool (*half)(bxInstruction_c *), BxExecutePtr_tR alone, BxExecutePtr_tR last>
+constexpr GroupPair pairAtEnd(void)
+{
+  return { alone, last, { NULL, &group_pair<half, alone, last> } };
+}
+
+#define PAIR(...) pairOf<__VA_ARGS__>()
+#define PAIR_LAST(...) pairAtEnd<__VA_ARGS__>()
+
+#define TO_REG(name) &group_reg<group_##name, false>, &group_reg<group_##name, true>
+#define TO_LEA(name) &group_lea<group_##name, false, false>, &group_lea<group_##name, false, true>
+#define TO_LOAD(name) &group_load<group_##name, false, false>, &group_load<group_##name, false, true>
+#define TO_STORE(name) &group_store<group_##name, false, false>, &group_store<group_##name, false, true>
+#define TO_BRANCH(name) &group_branch<group_##name, false>, &group_branch<group_##name, true>
+#define TO_PUSH &group_push<false>, &group_push<true>
+#define TO_POP &group_pop<false>, &group_pop<true>
+
+#define PAIR_MOVES(...) \
+  PAIR(__VA_ARGS__, TO_LOAD(MOV_GqEqM)), PAIR(__VA_ARGS__, TO_STORE(MOV_EqGqM)), \
+  PAIR(__VA_ARGS__, TO_REG(MOV_GqEqR)), PAIR(__VA_ARGS__, TO_LEA(LEA_GqM))
+#define PAIR_EQUAL(...) PAIR(__VA_ARGS__, TO_BRANCH(JZ_Jq)), PAIR(__VA_ARGS__, TO_BRANCH(JNZ_Jq))
+#define PAIR_COMPARE(...) PAIR_EQUAL(__VA_ARGS__), \
+  PAIR(__VA_ARGS__, TO_BRANCH(JB_Jq)), PAIR(__VA_ARGS__, TO_BRANCH(JNB_Jq)), \
+  PAIR(__VA_ARGS__, TO_BRANCH(JBE_Jq)), PAIR(__VA_ARGS__, TO_BRANCH(JNBE_Jq)), \
+  PAIR(__VA_ARGS__, TO_BRANCH(JL_Jq)), PAIR(__VA_ARGS__, TO_BRANCH(JNL_Jq)), \
+  PAIR(__VA_ARGS__, TO_BRANCH(JLE_Jq)), PAIR(__VA_ARGS__, TO_BRANCH(JNLE_Jq))
+
+static const GroupPair groupPairs[] = {
+  PAIR_EQUAL(REG(TEST_GqR_ZERO_IDIOM)),
+  PAIR_EQUAL(REG(TEST_GdR_ZERO_IDIOM)),
+  PAIR_EQUAL(REG(TEST_EbGbR)),
+  PAIR_EQUAL(LOAD(TEST_EbIbM)),
+  PAIR_COMPARE(REG(CMP_GqEqR)),
+  PAIR_COMPARE(REG(CMP_EqIdR)),
+  PAIR_COMPARE(REG(CMP_GdEdR)),
+  PAIR_COMPARE(REG(CMP_EdIdR)),
+  PAIR_COMPARE(LOAD(CMP_GqEqM)),
+  PAIR_COMPARE(LOAD(CMP_EqGqM)),
+  PAIR_COMPARE(LOAD(CMP_EqIdM)),
+  PAIR_COMPARE(LOAD(CMP_EdIdM)),
+  PAIR_COMPARE(LOAD(CMP_EbIbM)),
+  PAIR_MOVES(LOAD(MOV_GqEqM)),
+  PAIR_MOVES(STORE(MOV_EqGqM)),
+  PAIR_MOVES(REG(MOV_GqEqR)),
+  PAIR_MOVES(LEA(LEA_GqM)),
+  PAIR_MOVES(REG(SUB_EqIdR)),
+  PAIR(LOAD(MOV_GqEqM), TO_LOAD(MOV64_GdEdM)),
+  PAIR(LOAD(MOV_GqEqM), TO_BRANCH(JMP_Jq)),
+  PAIR_LAST(LOAD(MOV_GqEqM), &group_call),
+  PAIR_LAST(STORE(MOV_EqGqM), &group_call),
+  PAIR_LAST(REG(MOV_GqEqR), &group_call),
+  PAIR_LAST(LEA(LEA_GqM), &group_call),
+  PAIR(REG(MOV_GqEqR), TO_REG(SUB_EqIdR)),
+  PAIR(REG(MOV_GqEqR), TO_REG(ADD_EqIdR)),
+  PAIR(REG(MOV_GqEqR), TO_REG(SHR_EqR)),
+  PAIR(REG(MOV_GqEqR), TO_PUSH),
+  PAIR(PUSH, TO_REG(MOV_GqEqR)),
+  PAIR(PUSH, TO_REG(MOV_GdEdR)),
+  PAIR(PUSH, TO_PUSH),
+  PAIR(POP, TO_POP),
+  PAIR_LAST(POP, &group_ret),
+  PAIR(REG(ADD_EqIdR), TO_POP),
+  PAIR(REG(ZERO_IDIOM_GdR), TO_REG(ZERO_IDIOM_GdR)),
+  PAIR(REG(ZERO_IDIOM_GdR), TO_BRANCH(JMP_Jq)),
+};
+
+#undef PUSH
+#undef POP
+
+// The pair of these two handlers, or NULL.
+static BxExecutePtr_tR groupPairOf(const GroupOp *a, const GroupOp *b, bool last)
+{
+  const unsigned ops = sizeof(groupOps) / sizeof(groupOps[0]), pairs = sizeof(groupPairs) / sizeof(groupPairs[0]);
+  static Bit8u known[ops][ops], ready; // number in groupPairs + 1
+  BX_ASSERT(pairs < 256);
+  if (! ready) {
+    ready = 1;
+    for (unsigned n = 0; n < pairs; n++) {
+      unsigned x = 0, y = 0;
+      while (x < ops && groupOps[x].fast[0] != groupPairs[n].first) x++;
+      while (y < ops && groupOps[y].fast[0] != groupPairs[n].second && groupOps[y].fast[1] != groupPairs[n].second) y++;
+      if (x < ops && y < ops) known[x][y] = n + 1;
+      else BX_PANIC(("pair %u is not in groupOps", n));
+    }
+  }
+  unsigned n = known[a - groupOps][b - groupOps];
+  return n ? groupPairs[n - 1].fast[last] : NULL;
+}
+
 // What assignHandler() gives these instructions.
 static BxExecutePtr_tR usualHandler(const bxInstruction_c *i)
 {
@@ -615,6 +784,11 @@ void groupInstructions(bxInstruction_c *i, unsigned count)
       i[n].groupOwnLen = own;
       i[n].setILen(rest);
       rest -= own;
+    }
+    for (unsigned n = start; fits && n + 1 < end; n++) {
+      if (i[n].execute1 != ops[n - start]->fast[0] || i[n+1].execute1 != ops[n + 1 - start]->fast[n + 2 == end]) continue; // indexed
+      BxExecutePtr_tR pair = groupPairOf(ops[n - start], ops[n + 1 - start], n + 2 == end);
+      if (pair) i[n++].execute1 = pair;
     }
     start = end;
   }
