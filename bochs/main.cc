@@ -1374,8 +1374,10 @@ extern "C" EMSCRIPTEN_KEEPALIVE int td_grow_heap(double size)
 // halts). Returns 0 while running, 1 if the CPU is halted waiting for an
 // interrupt, -1 once Bochs has shut down.
 extern "C" void td_icache_ready(void); // cpu/icache.cc
+extern Bit32u td_slice;
 extern "C" EMSCRIPTEN_KEEPALIVE int td_run(void)
 {
+  td_slice++;
   if (bx_pc_system.kill_bochs_request) return -1;
   bx_td_idle_usec = 0;
   td_icache_ready();
@@ -1393,6 +1395,13 @@ extern "C" EMSCRIPTEN_KEEPALIVE int td_run(void)
 extern "C" EMSCRIPTEN_KEEPALIVE double td_idle_usec(void)
 {
   return bx_td_idle_usec;
+}
+
+// The TSC follows the host's clock at this speed (cpu/proc_ctrl.cc). Builds
+// without this function count instructions there.
+extern "C" EMSCRIPTEN_KEEPALIVE double td_tsc_hz(void)
+{
+  return 1e9;
 }
 
 // Diagnostics: how far the guest's realtime clock lags host time.

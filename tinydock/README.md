@@ -274,6 +274,23 @@ Since v0.4.0, a read of `/.fscmd` waits while its request is in flight
 and the same idle sleep costs 8.6–8.9% of a core. The rest is mostly the
 guest's 100 Hz jiffies tick.
 
+### Clock
+
+The TSC follows the host's clock (`Module.tdNow`) at 1 GHz, so Linux can use it
+as its clock. `_td_tsc_hz()` returns 1e9; it is missing in builds up to v0.12.0,
+where the TSC counted instructions and the guest had to run with `tsc=unstable`:
+its clock then moved in steps of 10 ms. Boot with
+
+    tsc=reliable tsc_early_khz=1000000 highres=off nohz=off
+
+`clock_gettime` then has a resolution of 1 ns and takes a third of the time.
+Timers still fire with the tick of 100 Hz. Without `highres=off nohz=off` a sleep
+of 1 ms takes 1.6 ms instead of 10, but the many more interrupts made 60 docker
+commands about 10% slower.
+
+A guest with this clock does not need `_td_realtime_lag_usec()` when its time is
+set after a restore: its clock never lags, only its timers do.
+
 ## Direct kernel boot
 
 `tinydock/direct/bochsrc` boots `tdboot.img` (built from `boot/boot.asm`)
@@ -358,10 +375,7 @@ also reseeds the guest kernel RNG after each restore (`tdio reseed`).
 
 ## Known issues
 - The host-directory 9p (`wasi0`) reports host uid/gid and ignores chown.
-- The probe kernel uses the TSC clocksource, which in Bochs counts executed
-  instructions (analyze.mjs rescales). tinydock's kernel boots with
-  `tsc=unstable` (jiffies), and with `clock: sync=realtime` its clock tracks
-  host time (20 s sleep and 42 s busy loop both within 0.1 s). With
+- With `clock: sync=realtime` the guest's timers track host time. With
   `time0=utc` the date is ~12 s ahead after boot; tinydock's agent resyncs.
 
 ## Experimental virtio-blk
