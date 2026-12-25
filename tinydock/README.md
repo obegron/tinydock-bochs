@@ -68,7 +68,7 @@ interpreter's own handlers.
   left before the instruction, by one exit for all accesses. With an exit at each
   access the code was larger and about 3% slower. The helper that returns an
   address and the single exit are ideas from https://github.com/portlandhodl/v86_64.
-- Code is hot after 3 samples. Half of all samples are forgotten every 8 s.
+- Code is hot after 6 samples. Half of all samples are forgotten every 16 s.
   Without that, an idle k3s cluster translated about 70 regions a second forever
   and gained nothing: 97% of a core instead of 69%.
 - At most 48 MB of WebAssembly is kept. What ran longest ago is freed.

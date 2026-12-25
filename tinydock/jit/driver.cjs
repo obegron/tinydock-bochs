@@ -21,6 +21,9 @@ const SPACE = 2 ** 40, addressOf = key => key % SPACE, modeOf = key => Math.floo
 // limit: MB of WebAssembly to keep; the compiled code is about four times that.
 // threshold: samples that make code hot. Every fade ms, half of them are forgotten
 // (0: never), so that code which hardly runs does not get there in the end.
+// What runs all the time gets there at threshold / fade samples a second: change
+// both together. Fewer samples made first starts slower, not faster: most of what
+// they translated ran too seldom to be worth it.
 // nice: the priority of the helper thread (Linux). pending: modules that the
 // helper thread may have waiting. Translating starts when the guest gets this
 // share of a core, after settle measurements of 50 ms of work each, and when no
@@ -31,8 +34,8 @@ const SPACE = 2 ** 40, addressOf = key => key % SPACE, modeOf = key => Math.floo
 // For tests: thread: false translates between slices, eager translates code
 // when it is decoded (1: of programs, 2: all), delay lets results arrive this
 // many ms late, and links is the number of TLB flushes after which to start over.
-const DEFAULTS = { on: true, limit: 48, threshold: 3, budget: 1000000, batch: 8, maxInstructions: 400, nice: 10, share: 0.96, idle: 1, settle: 4, pending: 4,
-  thread: true, eager: 0, delay: 0, fade: 8000, links: 0xc0000000, log() {} };
+const DEFAULTS = { on: true, limit: 48, threshold: 6, budget: 1000000, batch: 8, maxInstructions: 400, nice: 10, share: 0.96, idle: 1, settle: 4, pending: 4,
+  thread: true, eager: 0, delay: 0, fade: 16000, links: 0xc0000000, log() {} };
 
 // CPU time of this thread in ms. Older versions of Node cannot tell: then the
 // guest counts as having a core for itself.
