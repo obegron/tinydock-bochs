@@ -166,9 +166,8 @@ EMSCRIPTEN_KEEPALIVE void td_jit_dispatch(bxInstruction_c *i)
     if (BX_CPU_THIS_PTR async_event) return;
     biased = RIP + BX_CPU_THIS_PTR eipPageBias;
   }
-  bxICacheEntry_c *entry = BX_CPU_THIS_PTR iCache.find_entry(BX_CPU_THIS_PTR pAddrFetchPage + biased, BX_CPU_THIS_PTR fetchModeMask);
-  if (! entry) return;
-  i = entry->i;
+  i = BX_CPU_THIS_PTR iCache.find_trace(BX_CPU_THIS_PTR pAddrFetchPage + biased, BX_CPU_THIS_PTR fetchModeMask);
+  if (! i) return;
   jump.tag = tag; jump.stamp = BX_CPU_THIS_PTR iCache.traceLinkTimeStamp; jump.next = i;
   BX_EXECUTE_INSTRUCTION(i);
 }

@@ -139,10 +139,9 @@ int BX_CPU_C::cpu_loop(void)
       }
     }
 
-    bxICacheEntry_c *entry = getICacheEntry();
-    bxInstruction_c *i = entry->i;
-
 #if BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS
+    bxInstruction_c *i = getTrace();
+
     for(;;) {
       TD_COUNT(Dispatch);
 #if TD_JIT
@@ -170,9 +169,12 @@ int BX_CPU_C::cpu_loop(void)
 
       if (BX_CPU_THIS_PTR async_event) break;
 
-      i = getICacheEntry()->i;
+      i = getTrace();
     }
 #else // BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS == 0
+
+    bxICacheEntry_c *entry = getICacheEntry();
+    bxInstruction_c *i = entry->i;
 
     bxInstruction_c *last = i + (entry->tlen);
 
@@ -306,6 +308,44 @@ bxICacheEntry_c* BX_CPU_C::getICacheEntry(void)
   return entry;
 }
 
+// The same for the usual case that only the instructions are wanted.
+bxInstruction_c* BX_CPU_C::getTrace(void)
+{
+  bx_address eipBiased = RIP + BX_CPU_THIS_PTR eipPageBias;
+
+  if (eipBiased >= BX_CPU_THIS_PTR eipPageWindowSize) {
+    prefetch();
+    eipBiased = RIP + BX_CPU_THIS_PTR eipPageBias;
+  }
+
+  INC_ICACHE_STAT(iCacheLookups);
+
+  bx_phy_address pAddr = BX_CPU_THIS_PTR pAddrFetchPage + eipBiased;
+  bxInstruction_c *i = BX_CPU_THIS_PTR iCache.find_trace(pAddr, BX_CPU_THIS_PTR fetchModeMask);
+
+  if (i == NULL)
+  {
+    // iCache miss. No validated instruction with matching fetch parameters
+    // is in the iCache.
+    TD_COUNT(LookupMiss);
+    INC_ICACHE_STAT(iCacheMisses);
+    i = serveICacheMiss((Bit32u) eipBiased, pAddr)->i;
+  }
+
+#if BX_SUPPORT_CET
+  if (WaitingForEndbranch(CPL)) {
+    if (i->getIaOpcode() != (long64_mode() ? BX_IA_ENDBRANCH64 : BX_IA_ENDBRANCH32) && i->getIaOpcode() != BX_IA_INT3) {
+      if (LegacyEndbranchTreatment(CPL)) {
+        BX_ERROR(("Endbranch is expected for CPL=%d", CPL));
+        exception(BX_CP_EXCEPTION, BX_CP_ENDBRANCH);
+      }
+    }
+  }
+#endif
+
+  return i;
+}
+
 #if BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS && BX_ENABLE_TRACE_LINKING
 
 // The function is called after taken branch instructions and tries to link the branch to the next trace
@@ -358,13 +398,13 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::linkTrace(bxInstruction_c *i)
   INC_ICACHE_STAT(iCacheLookups);
 
   bx_phy_address pAddr = BX_CPU_THIS_PTR pAddrFetchPage + eipBiased;
-  bxICacheEntry_c *entry = BX_CPU_THIS_PTR iCache.find_entry(pAddr, BX_CPU_THIS_PTR fetchModeMask);
+  next = BX_CPU_THIS_PTR iCache.find_trace(pAddr, BX_CPU_THIS_PTR fetchModeMask);
 
-  if (entry != NULL) // link traces - handle only hit cases
+  if (next != NULL) // link traces - handle only hit cases
   {
     TD_COUNT(Relink);
-    i->setNextTrace(entry->i, BX_CPU_THIS_PTR iCache.traceLinkTimeStamp);
-    i = entry->i;
+    i->setNextTrace(next, BX_CPU_THIS_PTR iCache.traceLinkTimeStamp);
+    i = next;
     BX_EXECUTE_INSTRUCTION(i);
   }
   TD_COUNT(LinkMiss);
@@ -712,12 +752,8 @@ void BX_CPU_C::prefetch(void)
   }
 
 #if BX_SUPPORT_SMP == 0
-  Bit64u &at = td_code_at[bxPageWriteStampTable::hash(BX_CPU_THIS_PTR pAddrFetchPage)];
-  Bit64u entered = (((Bit64u) laddr >> 12) & BX_CONST64(0xfffffffff)) | (Bit64u) td_code_flushes << 36;
-  if (at != entered) {
-    if (at != 0 && (at ^ entered) >> 36 == 0) BX_CPU_THIS_PTR iCache.breakLinks();
-    at = entered;
-  }
+  if (! fetchPtr) td_code_learned(laddr, BX_CPU_THIS_PTR pAddrFetchPage, tlbEntry);
+  else if (td_code_twice) td_code_entered(laddr, BX_CPU_THIS_PTR pAddrFetchPage);
 #endif
 
   if (fetchPtr) {

@@ -104,13 +104,23 @@ BX_CPP_INLINE void bxPageWriteStampTable::resetWriteStamps(void)
 extern bxPageWriteStampTable pageWriteStampTable;
 
 #if BX_SUPPORT_SMP == 0
-// Where each physical page with code was entered last. A link belongs to the
-// decoded code of a page, so with the page at two addresses it could lead on
-// from one to what follows the other.
-// The address without its low 12 bits in 36 bits, and a count of TLB flushes,
-// which break all links anyway.
+// A link belongs to the decoded code of a page, so with the page at two
+// addresses it could lead on from one to what follows the other. This finds
+// such pages when the ITLB learns an address: where each physical page was put
+// last, without the low 12 bits in 36 bits, and a count of ITLB flushes, or
+// TD_CODE_GLOBAL for an entry that a flush can leave. From then on, until the
+// ITLB has none of these entries any more, prefetch() looks at each page that
+// it enters, and all links break when one changes its address.
 extern Bit64u td_code_at[1 << 20];
 extern Bit32u td_code_flushes;
+extern Bit32u td_code_twice; // 1: until the next flush, 2: until one of all entries
+#define TD_CODE_GLOBAL 0xfffffff
+void td_code_learned(bx_address laddr, bx_phy_address ppf, const bx_TLB_entry *entry);
+void td_code_entered(bx_address laddr, bx_phy_address ppf);
+// Can code have run at this address since the last ITLB flush? Most of the
+// pages that INVLPG is for have data, and then the links can stay.
+bool td_code_seen(bx_address laddr);
+void td_code_flushed(bool all);
 #endif
 
 // The WASM build can trade a larger direct-mapped index for fewer
@@ -166,11 +176,27 @@ BX_CPP_INLINE void flushSMC(bxICacheEntry_c *e)
   }
 }
 
+// The traces found last, close together. The entries are spread over the whole
+// index, one place per byte of guest code, so that nearly each one that is not
+// in use all the time has to come from memory.
+#define BX_ICACHE_RECENT (64 * 1024) /* not fewer: see recent */
+
 class BOCHSAPI bxICache_c {
 public:
   bxICacheEntry_c entry[BxICacheEntries];
   bxInstruction_c mpool[BxICacheMemPool];
   unsigned mpindex;
+
+  // The place holds the rest of the address: bits 2 to 15.
+  struct Recent {
+    Bit32u tag; // address bits 16 to 39, fetchModeMask in 6 bits, address bits 0 and 1
+    bxInstruction_c *i; // or NULL
+  } recent[BX_ICACHE_RECENT];
+
+  // One bit for each address, set when a trace starts there. While code is
+  // decoded, each instruction asks for a trace at the next one, and nearly
+  // always there is none.
+  Bit32u starts[BxICacheEntries / 32];
 
   Bit32u traceLinkTimeStamp;
 
@@ -210,8 +236,10 @@ public:
     mpindex += e->tlen;
 
     // register page split entry
-    if (pageSplitIndex[nextPageSplitIndex].ppf != BX_ICACHE_INVALID_PHY_ADDRESS)
+    if (pageSplitIndex[nextPageSplitIndex].ppf != BX_ICACHE_INVALID_PHY_ADDRESS) {
+      forget(pageSplitIndex[nextPageSplitIndex].e);
       pageSplitIndex[nextPageSplitIndex].e->pAddr = BX_ICACHE_INVALID_PHY_ADDRESS;
+    }
 
     pageSplitIndex[nextPageSplitIndex].ppf = paddr;
     pageSplitIndex[nextPageSplitIndex].e = e;
@@ -236,6 +264,52 @@ public:
        return NULL;
 
     return e;
+  }
+
+  BX_CPP_INLINE void started(bx_phy_address pAddr)
+  {
+    starts[(pAddr & (BxICacheEntries-1)) >> 5] |= 1 << (pAddr & 31);
+  }
+  BX_CPP_INLINE bool canStart(bx_phy_address pAddr) const
+  {
+    return (starts[(pAddr & (BxICacheEntries-1)) >> 5] >> (pAddr & 31)) & 1;
+  }
+
+  BX_CPP_INLINE Recent& recentOf(bx_phy_address pAddr)
+  {
+    return recent[((Bit32u) (pAddr >> 2) + (Bit32u) (pAddr >> 16) * 0x9e35) & (BX_ICACHE_RECENT-1)];
+  }
+  BX_CPP_INLINE static Bit32u recentTag(bx_phy_address pAddr, unsigned fetchModeMask)
+  {
+    return (Bit32u) (pAddr >> 16) << 8 | fetchModeMask << 2 | ((Bit32u) pAddr & 3);
+  }
+
+  // The start of the trace at this address, or NULL.
+  BX_CPP_INLINE bxInstruction_c* find_trace(bx_phy_address pAddr, unsigned fetchModeMask)
+  {
+    Recent &r = recentOf(pAddr);
+    Bit32u tag = recentTag(pAddr, fetchModeMask);
+    if (r.tag == tag && r.i != NULL) return r.i;
+    if (! canStart(pAddr)) return NULL;
+    bxICacheEntry_c* e = find_entry(pAddr, fetchModeMask);
+    if (e == NULL) return NULL;
+    // two places in the index can have the same tag only above 1 TB
+    if (pAddr >> 40 == 0) { r.tag = tag; r.i = e->i; }
+    return e->i;
+  }
+
+  // Before an entry becomes invalid or gets another trace.
+  BX_CPP_INLINE void forget(const bxICacheEntry_c *e)
+  {
+    Recent &r = recentOf(e->pAddr);
+    if (((r.tag ^ recentTag(e->pAddr, 0)) & ~(63 << 2)) == 0) r.i = NULL;
+  }
+
+  // flushSMC() for an entry of this cache
+  BX_CPP_INLINE void drop(bxICacheEntry_c *e)
+  {
+    forget(e);
+    flushSMC(e);
   }
 
   BX_CPP_INLINE bool breakLinks()
@@ -268,6 +342,8 @@ BX_CPP_INLINE void bxICache_c::flushICacheEntries(void)
     pageSplitIndex[i].ppf = BX_ICACHE_INVALID_PHY_ADDRESS;
 
   mpindex = 0;
+  memset((void *) recent, 0, sizeof(recent));
+  memset((void *) starts, 0, sizeof(starts));
 
 #if TD_JIT
   // Branches of compiled regions stay, so their links have to expire. The host
@@ -303,7 +379,7 @@ BX_CPP_INLINE void bxICache_c::handleSMC(bx_phy_address pAddr, Bit32u mask)
       if (pageSplitIndex[i].ppf != BX_ICACHE_INVALID_PHY_ADDRESS) {
         if (pAddrIndex == bxPageWriteStampTable::hash(pageSplitIndex[i].ppf)) {
           pageSplitIndex[i].ppf = BX_ICACHE_INVALID_PHY_ADDRESS;
-          flushSMC(pageSplitIndex[i].e);
+          drop(pageSplitIndex[i].e);
         }
       }
     }
@@ -317,7 +393,7 @@ BX_CPP_INLINE void bxICache_c::handleSMC(bx_phy_address pAddr, Bit32u mask)
   if (td_jit_pages[pAddrIndex & 0xffff]) {
     for (unsigned index=0; index < 4096; index++, e++)
       if (pAddrIndex == bxPageWriteStampTable::hash(e->pAddr) && (e->traceMask & mask) != 0)
-        flushSMC(e);
+        drop(e);
     return;
   }
 #endif
@@ -328,7 +404,7 @@ BX_CPP_INLINE void bxICache_c::handleSMC(bx_phy_address pAddr, Bit32u mask)
     if (line_mask > mask) break;
     for (unsigned index=0; index < 128; index++, e++) {
       if (pAddrIndex == bxPageWriteStampTable::hash(e->pAddr) && (e->traceMask & mask) != 0) {
-        flushSMC(e);
+        drop(e);
       }
     }
   }
@@ -339,7 +415,7 @@ BX_CPP_INLINE void bxICache_c::invalidatePageSplitICacheEntries(void)
   for (unsigned i=0;i<BX_ICACHE_PAGE_SPLIT_ENTRIES;i++) {
     if (pageSplitIndex[i].ppf != BX_ICACHE_INVALID_PHY_ADDRESS) {
       pageSplitIndex[i].ppf = BX_ICACHE_INVALID_PHY_ADDRESS;
-      flushSMC(pageSplitIndex[i].e);
+      drop(pageSplitIndex[i].e);
     }
   }
   nextPageSplitIndex = 0;
