@@ -41,8 +41,13 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
   end_##name: for (int n = 0; n < 12288; n += 8) mix(*(uint64_t *) (area + n)); printf("%-18s %5lu faults %016lx\n", #name, faults, digest); fflush(stdout); }
 #define PAGE area + 4096 + 32 * (n % 100)
 #define CROSS area + 4096 - 1 - n % 7 /* begins in the page before */
+#define NEAR area + 4096 - 4 - 4 * (n % 30) /* the first is in the page before, others are not */
 #define ODD (uint8_t *) (0x8000000000000000ull | (uint64_t) area) /* not canonical */
 #define LOW area + 4096 + 32 * (n % 100) + 1 + n % 15
+#define SEVERAL(way, how, address) /* one check for several accesses */ \
+  FAULT(load_store_##way, "mov (%%rsi), %%rdx; mov %%rbx, 8(%%rsi)", how, address) FAULT(loads_store_##way, "mov 8(%%rsi), %%rdx; add 16(%%rsi), %%rdx; add %%rdx, 1(%%rsi)", how, address) FAULT(stores_##way, "mov %%rbx, (%%rsi); mov %%edx, 12(%%rsi); movb $7, 5(%%rsi)", how, address) \
+  FAULT(moved_##way, "mov (%%rsi), %%rdx; add $16, %%rsi; add (%%rsi), %%rdx; sub $8, %%rsi; mov %%rdx, (%%rsi); sub $8, %%rsi", how, address) FAULT(wide_##way, "mov 100(%%rsi), %%rdx; movdqu 40(%%rsi), %%xmm3; mov %%rdx, 60(%%rsi)", how, address) \
+  FAULT(branch_##way, "mov (%%rsi), %%rdx; test $1, %%dl; jz 1f; mov %%rbx, 16(%%rsi); jmp 2f; 1: add 24(%%rsi), %%rdx; 2: add 8(%%rsi), %%rdx", how, address)
 #define EACH(way, how, address) \
   FAULT(load8_##way, "mov (%%rsi), %%rdx", how, address) FAULT(load4_##way, "mov 0x4(%%rsi), %%edx", how, address) FAULT(load1_##way, "movzbl 0x3(%%rsi), %%edx", how, address) FAULT(store8_##way, "mov %%rbx, (%%rsi)", how, address) FAULT(store2_##way, "mov %%bx, 0x2(%%rsi)", how, address) \
   FAULT(add_##way, "add %%rbx, (%%rsi)", how, address) FAULT(cmp_##way, "cmp %%rbx, (%%rsi)", how, address) FAULT(adc_##way, "adc (%%rsi), %%rdx", how, address) FAULT(inc_##way, "incl (%%rsi)", how, address) FAULT(cmpxchg_##way, "lock cmpxchg %%rbx, (%%rsi)", how, address) FAULT(xadd_##way, "lock xadd %%rbx, (%%rsi)", how, address) FAULT(xchg_##way, "xchg %%rbx, (%%rsi)", how, address) \
@@ -68,6 +73,7 @@ int main(void)
   struct sigaction a = { .sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK }; sigaction(SIGSEGV, &a, 0); sigaction(SIGBUS, &a, 0);
   area = mmap(0, 12288, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); for (int n = 0; n < 12288; n++) area[n] = n * 7 + (n >> 8);
   EACH(page, 0, PAGE) EACH(cross, 0, CROSS) EACH(canonical, 1, ODD)
+  SEVERAL(page, 0, PAGE) SEVERAL(cross, 0, CROSS) SEVERAL(near, 0, NEAR) SEVERAL(canonical, 1, ODD)
   FAULT(movdqa, "movdqa (%%rsi), %%xmm3", 2, LOW) FAULT(storedqa, "movdqa %%xmm0, (%%rsi)", 2, LOW) FAULT(pxor, "pxor (%%rsi), %%xmm3", 2, LOW)
   digest = 0xcbf29ce484222325ull;
   for (int n = 0; n < 3000; n++) mix(deep(n % 90, n)); DONE("deep") for (int n = 0; n < 200; n++) mix(twice(n % 14, n)); DONE("twice")
