@@ -32,7 +32,7 @@ const LOAD = { 1: 0x31, 2: 0x33, 4: 0x35, 8: 0x29 }, STORE = { 1: 0x3c, 2: 0x3d,
 const ALIGN = { 1: 0, 2: 1, 4: 2, 8: 3 };
 
 class Code {
-  constructor(params) { this.b = []; this.locals = []; this.params = params; this.depth = 0; this.hints = []; this.free = { [I32]: [], [I64]: [] }; }
+  constructor(params) { this.b = []; this.locals = []; this.params = params; this.depth = 0; this.hints = []; this.gaps = []; this.free = { [I32]: [], [I64]: [] }; }
   local(type) { this.locals.push(type); return this.params + this.locals.length - 1; }
   op(name) { const o = O[name]; if (o === undefined) throw new Error("op " + name); this.b.push(o); return this; }
   get(l) { this.b.push(0x20); uleb(this.b, l); return this; }
@@ -58,6 +58,11 @@ class Code {
   shuffle(list) { if (list.length !== 16 || list.some(l => !(l >= 0 && l < 32))) throw new Error("shuffle " + list); this.v(V.shuffle); this.b.push(...list); return this; }
   lane(op, n) { this.v(op); this.b.push(n); return this; }
   // likely: a hint. What is not likely goes out of the way of the hot code.
+  // A constant that is known later: -8192 to 8191, always in two bytes.
+  later(type, value) { this.b.push(type === I32 ? 0x41 : 0x42, 0, 0); this.gaps.push(this.b.length - 2, value); return this; }
+  fill() {
+    for (let n = 0; n < this.gaps.length; n += 2) { const v = this.gaps[n + 1](); this.b[this.gaps[n]] = v & 127 | 128; this.b[this.gaps[n] + 1] = v >> 7 & 127; }
+  }
   if(likely, type = VOID) { if (likely !== undefined) this.hints.push(this.b.length, likely ? 1 : 0); this.b.push(0x04, type); this.depth++; return this; }
   else() { this.b.push(0x05); return this; }
   block() { this.b.push(0x02, VOID); this.depth++; return this; }
@@ -189,7 +194,10 @@ function environment(M, { count = false } = {}) {
   if (count) { o.stepsOf = M._malloc(names.length * 8) >>> 0; new Uint8Array(M.wasmMemory.buffer, o.stepsOf, names.length * 8).fill(0); }
   return { o, names };
 }
-const COUNTERS = ["entries", "instructions", "steps", "fills", "leaves", "exitLink", "exitPlain", "exitHandler", "exitTurn", "callOut", "callBack", "retBack"];
+// Bytes that one check can cover: at most 255. For writes td_jit_place looks for
+// code only at both ends, in parts of 128 bytes: no part may lie between them.
+const SPAN = 240, WRITE_SPAN = 129;
+const COUNTERS = ["entries", "instructions", "steps", "fills", "leaves", "grouped", "alone", "exitLink", "exitPlain", "exitHandler", "exitTurn", "callOut", "callBack", "retBack"];
 
 class Jit {
   // env: o (addresses in the emulator, see environment()) and names of opcodes.
@@ -588,21 +596,55 @@ class Jit {
     // or OR of its own size, so none of the loads here is used that way: 5% of
     // the time of a database job. An invalid entry has the address -1, which
     // can be within the range below, but allows no access.
-    const lookup = (size, write, aligned) => {
+    const lookup = (size, write) => {
       c.get(L.ea).op("wrap").i32(7).op("i32shr_u").i32((o.tlbCount - 1) * 32).op("i32and").tee(L.e);
-      c.load(8, o.tlb).get(L.ea).op("i64sub").i64(4096 - size).op("i64add").i64(4096 - size).op("i64le_u");
+      c.load(8, o.tlb).get(L.ea).op("i64sub").later(I64, () => 4096 - size()).op("i64add").later(I64, () => 4096 - size()).op("i64le_u");
       c.get(L.e).load(4, o.tlb + o.tlbAccess).get(L.access).op("extend_u").i64(write ? 2 : 0).op("i64shl").op("i64and").i64(0).op("i64ne").op("i32and");
       if (write) c.get(L.e).load(8, o.tlb + o.tlbPpf).i64(12).op("i64shr_u").op("wrap").i32(0xfffff).op("i32and").i32(2).op("i32shl").load(4, o.stamps).op("i64eqz").op("i32and");
-      if (aligned) c.get(L.ea).op("wrap").i32(size - 1).op("i32and").op("i32eqz").op("i32and");
       return c;
     };
-    // Where the operand at L.ea is, in L.host. All that can fail in an instruction is
+    // Values of registers, as far as they are known: number of an unknown value
+    // and what was added to it. Accesses with the same value and near each other
+    // are a group. The first checks the range of all, which is
+    // known at the end, and keeps its place in memory. A write needs a group that began with one: only
+    // then is it sure that the page is written.
+    let values = {}, groups = new Map(), unknown = 0;
+    const valueOf = n => values[n] ??= [++unknown, 0];
+    const forget = () => { values = {}; groups = new Map(); };
+    const changed = i => { // after instruction i
+      if (i.k === "other") { forget(); return; }
+      const def = this.effects(i).def, added = [];
+      if (["push", "pushm", "call", "calli"].includes(i.k)) added.push([4, -8]);
+      else if (i.k === "pop" && i.dst !== 4) added.push([4, 8]);
+      else if (i.k === "alu" && i.reg && i.form === "I" && i.size === 8 && (i.op === "ADD" || i.op === "SUB")) added.push([i.dst, i.op === "ADD" ? i.id : -i.id]);
+      const kept = added.map(([n, d]) => { const [v, a] = valueOf(n); return [n, [v, a + d]]; });
+      for (let n = 0; n < 16; n++) if (def & 1 << n) delete values[n];
+      for (const [n, v] of kept) values[n] = v;
+    };
+    // Where the operand of i is, in L.host. All that can fail in an instruction is
     // here, before it changes anything: then the interpreter runs all of it.
     const place = (i, size, write, aligned) => {
-      lookup(size, write, aligned).if(true, I32);
-      c.get(L.e).load(4, o.tlb + o.tlbHost).get(L.ea).i64(4095).op("i64and").op("i64or").op("wrap");
+      const rip = ripBase(i.base), b = rip ? [-1, i.groupEnd] : i.base < 16 ? valueOf(i.base) : [-2, 0], x = i.index !== 4 && i.index < 16 ? valueOf(i.index) : [-3, 0];
+      const key = [b[0], x[0], x[0] < 0 ? 0 : i.scale, i.seg === 4 || i.seg === 5 ? i.seg : 0].join(), at = b[1] + i.disp + x[1] * 2 ** i.scale;
+      const how = size | (write ? 256 : 0) | (aligned ? 512 : 0), g = groups.get(key);
+      if (g && (g.write || !write) && Math.max(g.max, at + size) - Math.min(g.min, at) <= (g.write ? WRITE_SPAN : SPAN)) {
+        g.min = Math.min(g.min, at); g.max = Math.max(g.max, at + size); counted("grouped");
+        const own = () => c.get(g.host).later(I32, () => at - g.min).op("i32add");
+        c.get(g.host); if (aligned) { c.op("i32eqz"); own().i32(size - 1).op("i32and").op("i32or").op("i32eqz"); }
+        c.if(true, I32); own();
+        c.else(); counted("alone"); address(i).i32(how).call(PLACE).tee(L.host).op("i32eqz").if(false); leaveAt(i.real ?? i); c.end();
+        c.get(L.host).end().set(L.host);
+        return;
+      }
+      const n = { min: at, max: at + size, write: !!write, host: c.local(I32) }, span = () => n.max - n.min, own = () => at - n.min;
+      groups.set(key, n);
+      address(i).later(I64, () => -own()).op("i64add").set(L.ea);
+      lookup(span, write);
+      if (aligned) c.get(L.ea).op("wrap").later(I32, own).op("i32add").i32(size - 1).op("i32and").op("i32eqz").op("i32and");
+      c.if(true, I32).get(L.e).load(4, o.tlb + o.tlbHost).get(L.ea).i64(4095).op("i64and").op("i64or").op("wrap").tee(n.host).later(I32, own).op("i32add");
       c.else(); counted("fills");
-      c.get(L.ea).i32(size | (write ? 256 : 0) | (aligned ? 512 : 0)).call(PLACE).tee(L.host).op("i32eqz").if(false); leaveAt(i.real ?? i); c.end();
+      c.get(L.ea).later(I32, () => span() | (write ? 256 : 0)).call(PLACE).set(n.host);
+      c.get(L.ea).later(I64, own).op("i64add").i32(how).call(PLACE).tee(L.host).op("i32eqz").if(false); leaveAt(i.real ?? i); c.end();
       c.get(L.host).end().set(L.host);
     };
     const host = () => c.get(L.host);
@@ -743,14 +785,12 @@ class Jit {
     const canDo = i => i.k !== "other";
     const memory = (i, size, write, fast, aligned) => {
       need(this.effects(i).use);
-      address(i).set(L.ea);
       place(i, size, write, aligned);
       fast();
     };
     const loadValue = (i, size) => {
       const value = temp(I64);
       need(this.effects(i.real ?? i).use);
-      address(i).set(L.ea);
       place(i, size, false);
       host().load(size).set(value);
       return value;
@@ -1047,8 +1087,7 @@ class Jit {
     };
     // Push the return address of a call.
     const pushReturn = i => {
-      address(stackSlot(i, -8)).set(L.ea);
-      place(i, 8, true);
+      place(stackSlot(i, -8), 8, true);
       host(); ripAt(i.end)().store(8);
       c.get(R(4)).i64(8).op("i64sub").set(R(4));
       have |= 16; dirty |= 16;
@@ -1063,7 +1102,7 @@ class Jit {
       counted("callBack");
       c.i32(1).i32(o.userPl).load8().op("i32shl").set(L.access);
       limit();
-      vhave = new Set(); vdirty = new Set(); have = 0; dirty = 0; flags = { k: "mem" };
+      vhave = new Set(); vdirty = new Set(); have = 0; dirty = 0; flags = { k: "mem" }; forget();
       c.i32(0).set(L.n); live = true; since = 0;
     };
     const goBack = to => {
@@ -1097,7 +1136,7 @@ class Jit {
     const body = b => {
       if (!b.inline) {
         have = b.have; dirty = b.dirty; since = 0; live = true;
-        vhave = new Set(); vdirty = new Set();
+        vhave = new Set(); vdirty = new Set(); forget();
         flags = { k: writesFlags ? "local" : "mem" };
       }
       for (const i of b.code) {
@@ -1106,9 +1145,9 @@ class Jit {
           since++;
           condition(i.cc);
           { const a = inside(b, i.target), z = inside(b, i.end); c.if(a === z ? undefined : a); }
-          const saved = [have, dirty, since, live, flags, new Set(vhave), new Set(vdirty)];
+          const saved = [have, dirty, since, live, flags, new Set(vhave), new Set(vdirty), { ...values }, new Map(groups)];
           branch(b, i.target, i);
-          c.end(); [have, dirty, since, live, flags, vhave, vdirty] = saved;
+          c.end(); [have, dirty, since, live, flags, vhave, vdirty, values, groups] = saved;
           branch(b, i.end);
           return;
         }
@@ -1121,6 +1160,7 @@ class Jit {
           if (v !== undefined) { canonical(v).op("i32eqz").if(false); leaveAt(i); c.end(); }
           if (i.k === "ret") { c.get(R(4)).i64(8 + (i.id & 0xffff)).op("i64add").set(R(4)); have |= 16; dirty |= 16; }
           else if (i.k !== "jmpi") pushReturn(i);
+          changed(i);
           since++;
           const to = i.k === "call" ? ripAt(i.target) : () => c.get(v);
           if (i.out && inside(b, i.end)) { callOut(i, to); branch(b, i.end); }
@@ -1130,7 +1170,7 @@ class Jit {
           return;
         }
         if (last && !b.succ.length) { handOver(i); return; } // ends the trace
-        instruction(i); since++;
+        instruction(i); since++; changed(i);
       }
       branch(b, b.succ[0]);
     };
@@ -1167,7 +1207,7 @@ class Jit {
     } else { start.inline = true; tree(start); }
     c.op("unreachable").end();
     if (left || c.usesLeft) leaveShared();
-    r.code = c; r.first = first;
+    c.fill(); r.code = c; r.first = first;
     return r;
   }
   // Leave to the interpreter: the usual handler, alone.
