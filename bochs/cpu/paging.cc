@@ -22,6 +22,7 @@
 #define NEED_CPU_REG_SHORTCUTS 1
 #include "bochs.h"
 #include "cpu.h"
+#include "tdjit.h"
 #include "msr.h"
 #define LOG_THIS BX_CPU_THIS_PTR
 
@@ -500,6 +501,9 @@ enum {
 
 void BX_CPU_C::page_fault(unsigned fault, bx_address laddr, unsigned user, unsigned rw)
 {
+#if TD_JIT
+  if (td_jit_trying) { td_jit_trying = false; throw TdFault(); }
+#endif
   unsigned isWrite = rw & 1;
 
   Bit32u error_code = fault | (user << 2) | (isWrite << 1);

@@ -69,7 +69,7 @@ class Driver {
     const { log, port, ...rest } = this.options = { ...DEFAULTS, ...options, shared: !!options?.port };
     this.log = log; this.settings = rest; // what the helper thread gets
     this.env = environment(M, rest);
-    this.imports = { e: { m: this.memory, t: this.table, link: M._td_jit_link, read: M._td_jit_read, dispatch: M._td_jit_dispatch } };
+    this.imports = { e: { m: this.memory, t: this.table, link: M._td_jit_link, place: M._td_jit_place, dispatch: M._td_jit_dispatch } };
     this.on = false;
     // regions: how many there are per place; other code can come to the same place
     this.counts = new Map(); this.regions = new Map(); this.asked = new Set();

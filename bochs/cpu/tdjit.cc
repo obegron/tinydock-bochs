@@ -64,6 +64,7 @@ static bool attach(TdRegion *r, bxICacheEntry_c *entry)
 // Calls that compiled code made as real calls and that still wait: where each
 // goes on. A RET to that place returns to it. cpu_loop() starts at 0 again.
 Bit32u td_jit_depth;
+bool td_jit_trying; // exception() throws a TdFault then, and does no more
 static Bit64u waiting[32];
 
 // For tests: translate every trace when it is decoded. 1: user code, 2: all.
@@ -118,16 +119,26 @@ void td_jit_sample(void)
 }
 
 extern "C" {
-// Called by compiled code when an access is not a plain TLB hit. The state
-// was written back, with prev_rip at the instruction: these can fault.
-EMSCRIPTEN_KEEPALIVE Bit64u td_jit_read(Bit32u seg, Bit64u laddr, Bit32u size)
+// Compiled code asks for the place of an operand when it is not a plain TLB hit.
+// how: size, 256 write, 512 aligned. This fills the TLB. 0: the interpreter must
+// run the instruction, as it can fault, crosses pages, is not in RAM or changes
+// code. Nothing has happened then that the guest could see.
+EMSCRIPTEN_KEEPALIVE Bit32u td_jit_place(Bit64u laddr, Bit32u how)
 {
-  switch (size) {
-    case 1: return BX_CPU_THIS_PTR read_linear_byte(seg, laddr);
-    case 2: return BX_CPU_THIS_PTR read_linear_word(seg, laddr);
-    case 4: return BX_CPU_THIS_PTR read_linear_dword(seg, laddr);
-    default: return BX_CPU_THIS_PTR read_linear_qword(seg, laddr);
+  Bit32u size = how & 255, offset = PAGE_OFFSET(laddr);
+  bool write = how & 256;
+  if (offset + size > 4096 || ! IsCanonical(laddr) || (how & 512 && laddr & (size - 1))) return 0;
+  bx_TLB_entry *entry = BX_DTLB_ENTRY_OF(laddr, 0);
+  td_jit_trying = true;
+  try { BX_CPU_THIS_PTR translate_linear(entry, laddr, USER_PL, write ? BX_WRITE : BX_READ); }
+  catch (const TdFault &) { return 0; }
+  td_jit_trying = false;
+  if (entry->lpf != LPFOf(laddr) || BX_CPU_THIS_PTR async_event) return 0;
+  if (write) {
+    Bit32u lines = 1 << (offset >> 7) | 1 << ((offset + size - 1) >> 7);
+    if (pageWriteStampTable.getFineGranularityMapping(entry->ppf) & lines) return 0;
   }
+  return entry->hostPageAddr | offset;
 }
 EMSCRIPTEN_KEEPALIVE void td_jit_link(bxInstruction_c *i)
 {
