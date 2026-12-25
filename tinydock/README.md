@@ -256,6 +256,15 @@ Docker guest, gzip took 8% less time, starting `mysqld --help` 5% less and
 starting containers 2% less. Anything that can fault or raise an event leaves
 the short path first, so the guest sees the same state as before.
 
+Within a group, common neighbours share one handler: a compare and its jump, two
+moves, two pops. That saves looking up the handler of the second. If the first
+of a pair cannot finish on the short path, both run alone. There are two lists.
+The longer one is not used while the JIT runs: what is left for the interpreter
+then is mostly code that seldom runs, and with all pairs starting k3s tools took
+about 2% more time. Without `--jit`, larger groups and pairs together took about
+12% less time for starting k3s tools and 22% less for gzip, sort, awk and sed.
+A new pair or group member has to occur in `common()` of `tests/cpucheck.c`.
+
 With `TRACE_STATS=1`, call `Module._td_trace_stats()` between slices to
 get the byte offset of ten cumulative unsigned 64-bit counters in WASM
 memory. The order is CPU-loop dispatches, CPU-loop instruction cache

@@ -558,6 +558,7 @@ static uint8_t *seq_code, *seq_area, *seq_at;   // area: closed, data, data, rea
 static int seq_trace, seq_pending;
 static struct { uint8_t *field; int size, after; } seq_fix[64];
 static uint8_t *seq_patch;                      // displacement of a store to code still to come
+static int seq_patch_wide;                      // a store of all 64 bits of a register, or of 32
 static uint64_t seq_base, seq_index;
 uint64_t seq_regs[16], seq_flags, seq_rsp;
 uint8_t *seq_start;
@@ -836,7 +837,77 @@ static void bits(void) {
     any_flags(a);
 }
 
+// What the emulator runs in pairs: the most common instructions, each as likely as
+// any other, so that all neighbours occur. CLD ends the group before it.
+static void common(void) {
+    static const uint8_t jumps[] = {2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15}, by[] = {0, 1, 4, 5, 6};
+    unsigned a = pick_reg(), b = pick_reg(), wide = pick(2), op = pick(68);
+    switch (op) {
+    case 0: case 1: modrm(wide, 0x85, a, a, 0, 0, 0); break;                 // test with itself
+    case 2: modrm(0, 0x84, pick(8), pick(8), 0, 0, 1); break;
+    case 3: modrm(0, 0xf6, 0, pick(8), 0, 1, 1); put(rnd(), 1); break;       // test with a number
+    case 4: modrm(0, 0xf6, 0, 0, 1, 1, 0); put(rnd(), 1); break;
+    case 5: modrm(0, 0x84, pick(8), 0, 1, 0, 1); break;
+    case 6: modrm(0, 0xf7, 0, b, 0, 4, 0); put(rnd(), 4); break;
+    case 7: case 8: modrm(wide, 0x39, a, pick(4) ? b : a, 0, 0, 0); break;   // compare
+    case 9: case 10: modrm(wide, 0x83, 7, b, 0, 1, 0); put(rnd(), 1); break;
+    case 11: modrm(wide, 0x3b, a, 0, 1, 0, 0); break;
+    case 12: modrm(wide, 0x39, a, 0, 1, 0, 0); break;
+    case 13: case 14: modrm(wide, 0x83, 7, 0, 1, 1, 0); put(rnd(), 1); break;
+    case 15: modrm(0, 0x80, 7, 0, 1, 1, 0); put(rnd(), 1); break;
+    case 16: modrm(0, 0x38, pick(8), pick(8), 0, 0, 1); break;
+    case 17: modrm(0, 0x80, 7, pick(8), 0, 1, 1); put(rnd(), 1); break;
+    case 18: modrm(0, 0x38, pick(8), 0, 1, 0, 1); break;
+    case 19: case 20: case 21: case 22: case 23: put(0x70 | jumps[pick(sizeof jumps)], 1); later(1); break;
+    case 24: case 25: put(0x74 | pick(2), 1); later(1); break;
+    case 26: put(0xeb, 1); later(1); break;
+    case 27: case 28: case 29: modrm(pick(3) != 0, 0x8b, a, 0, 1, 0, 0); break;   // moves
+    case 30: case 31: case 32: modrm(pick(3) != 0, 0x89, a, 0, 2, 0, 0); break;
+    case 33: case 34: modrm(wide, 0x89, a, b, 0, 0, 0); break;
+    case 35: case 36: modrm(wide, 0x8d, a, 0, 1, 0, 0); break;
+    case 37: modrm(0, 0x8a, pick(8), 0, 1, 0, 1); break;
+    case 38: modrm(0, 0x88, pick(8), 0, 2, 0, 1); break;
+    case 39: put(0x66, 1); modrm(0, pick(2) ? 0x8b : 0x89, a, 0, 1, 0, 0); break;
+    case 40: put(0x66, 1); modrm(0, 0x81, 5, b, 0, 2, 0); put(rnd(), 2); break;
+    case 41: modrm(0, 0x142, a, b, 0, 0, 0); break;
+    case 42: modrm(0, 0x1b6 | pick(2), a, 0, 1, 0, 0); break;
+    case 43: modrm(0, 0x1b6, a, pick(8), 0, 0, 1); break;
+    case 44: modrm(1, 0x63, a, b, pick(2), 0, 0); break;
+    case 45: case 46: case 47: if (b > 7) put(0x41, 1); put(0x50 | (b & 7), 1); break;
+    case 48: case 49: case 50: if (b > 7) put(0x41, 1); put(0x58 | (b & 7), 1); break;
+    case 51: case 52: modrm(wide, 0x83, by[pick(sizeof by)], b, 0, 1, 0); put(rnd(), 1); break;
+    case 53: { static const uint8_t alu[] = {0x01, 0x29, 0x09, 0x31}; modrm(wide, alu[pick(4)], a, b, 0, 0, 0); break; }
+    case 54: modrm(0, 0x31, a, a, 0, 0, 0); break;
+    case 55: modrm(wide, 0xff, pick(4) == 0, b, 0, 0, 0); break;
+    case 56: modrm(wide, 0xd1, 4 + pick(2), b, 0, 0, 0); break;              // shift by one
+    case 57: if (pick(2)) put(0x90, 1); else modrm(0, 0x11f, 0, 0, 1, 0, 0); break;
+    case 58: put((wide ? 0x48 : 0x40) | b >> 3, 1); put(0x90 | (b & 7), 1); break;
+    case 59: modrm(0, 0x194, 0, pick(8), 0, 0, 1); break;
+    case 60: if (wide) modrm(0, 0x33, a, 0, 1, 0, 0); else modrm(0, 0x0a, pick(8), 0, 1, 0, 1); break;
+    case 61: if (seq_patch) wide = seq_patch_wide;                           // maybe changed by the store below
+        if (wide) put(0x48 | b >> 3, 1); else if (b > 7) put(0x41, 1); put(0xb8 | (b & 7), 1);
+        if (seq_patch) { int32_t delta = seq_at - (seq_patch + 4); memcpy(seq_patch, &delta, 4); seq_patch = NULL; }
+        put(rnd(), wide ? 8 : 4); break;
+    case 63: case 64: case 65:                                               // a store to code still to come, and that code
+        if (seq_patch) break;
+        put((wide ? 0x48 : 0x40) | (a >> 3) << 2, 1); put(0x89, 1); put((a & 7) << 3 | 5, 1);
+        seq_patch = seq_at; seq_patch_wide = wide; put(0, 4); break;
+    case 66: put(0x54, 1); if (pick(2)) put(0x5a50, 2); put(0x5c, 1); break; // push and pop rsp
+    case 62: if (pick(3) == 0) { put(0xe8, 1); later(4); break; }            // call, or call and jump to a register, or return
+        put(0x48 | (a >> 3) << 2, 1); put(0x8d, 1); put((a & 7) << 3 | 5, 1); later(4);
+        if (pick(2)) {
+            if (a == b) b = a ? 0 : 1;
+            if (pick(2)) { modrm(0, 0x31, b, b, 0, 0, 0); modrm(1, 0x01, b, a, 0, 0, 0); } else { modrm(1, 0x89, a, b, 0, 0, 0); a = b; }
+            modrm(0, 0xff, pick(2) ? 4 : 2, a, 0, 0, 0);
+        }
+        else { if (a > 7) put(0x41, 1); put(0x50 | (a & 7), 1); if (pick(2)) { if (b > 7) put(0x41, 1); put(0x50 | (b & 7), 1); put(pick(2) ? 0x59 : 0x5a, 1); } put(0xc3, 1); }
+        break;
+    default: put(0xfc, 1);
+    }
+}
+
 static void instruction(void) {
+    if (seq_more == 4) { if (pick(8)) common(); else put(0xfc, 1); return; }
     if (seq_more == 3 && pick(4)) { if (pick(6)) vector(); else bits(); return; }
     if (seq_more == 2 && pick(3)) { large(); return; }
     if (seq_more && pick(2)) { more(); return; }
@@ -961,6 +1032,8 @@ static void all_sequences(int only) {
     random_sequences(40000, 20000, only);
     seq_more = 3; seq_vectors = 1;
     random_sequences(60000, 40000, only);
+    seq_more = 4; seq_vectors = 0;
+    random_sequences(100000, 28000, only);
 }
 
 // ADCX and ADOX add with the carry in CF or OF and change no other flag; MULX
