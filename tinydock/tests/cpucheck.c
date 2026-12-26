@@ -692,7 +692,9 @@ static void more(void) {
     case 11: modrm(wide, 0x140 + pick(16), a, 0, 1, 0, 0); break;
     case 12: op = pick(3);                                                  // xchg, xadd, cmpxchg
         modrm(wide, op == 0 ? 0x87 : op == 1 ? 0x1c1 : 0x1b1, a, b, memory, 0, 0); break;
-    case 13: if (wide) put(0x48, 1); put(0x98, 1); break;                   // cbw, cwde, cdqe
+    case 13: op = pick(3);
+        if (op == 2) { modrm(0, pick(4) ? 0x118 : 0x10d, pick(4), 0, 1, 0, 0); break; }   // prefetch
+        if (wide) put(0x48, 1); put(op ? 0x99 : 0x98, 1); break;            // cbw, cwde, cdqe; cwd, cdq, cqo
     case 14: modrm(0, 0x190 + pick(16), 0, pick(8), memory, 0, 1); break;
     case 15: op = pick(4);
         if (op == 0) { modrm(0, 0x80, n, pick(8), memory, 1, 1); put(rnd(), 1); }
