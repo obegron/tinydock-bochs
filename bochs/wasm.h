@@ -379,6 +379,9 @@ public:
   virtual unsigned queue_count() const { return MAX_QUEUE; }
   virtual void queue_notify(int queue_idx); // also re-run after an async 9p open
 
+protected:
+  virtual void virtio_reset();
+
 private:
   bool mem_read(bx_phy_address addr, unsigned len, void *data);
   bool mem_write(bx_phy_address addr, unsigned len, void *data);
@@ -387,7 +390,6 @@ private:
   void virtio_config_write(Bit32u offset, Bit32u val, unsigned len);
   Bit32u virtio_config_read(uint32_t offset, unsigned len);
   int get_desc(VIRTIODesc *desc, int queue_idx, int desc_idx);
-  void virtio_reset();
   int memcpy_to_from_queue(Bit8u *buf, int queue_idx, int desc_idx, int offset, int count, bool to_queue);
   int virtio_memcpy_to_ram(virtio_phys_addr_t addr,  Bit8u *buf, int count);
 };
