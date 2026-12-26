@@ -188,9 +188,9 @@ class Driver {
   // Is code decoded at this place that no region is for?
   changed(key) {
     const v = new DataView(this.memory.buffer), o = this.env.o, pAddr = addressOf(key), mode = modeOf(key);
-    const e = o.entries + (((pAddr % o.entryCount) ^ mode) >>> 0) * o.entrySize;
-    if (Number(v.getBigUint64(e, true)) !== pAddr) return false;
-    return v.getUint32(v.getUint32(e + 16, true), true) < this.base; // its handler
+    const at = (pAddr % o.entryCount) ^ mode; // or at the second place, see icache.h
+    const e = [at, at ^ 65].map(i => o.entries + i * o.entrySize).find(e => Number(v.getBigUint64(e, true)) === pAddr);
+    return e !== undefined && v.getUint32(v.getUint32(e + 16, true), true) < this.base; // its handler
   }
   // Use what another VM translated, if the code is the same: this region, and
   // the others of its module that fit. The rest would only be in the way.
