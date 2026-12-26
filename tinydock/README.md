@@ -223,6 +223,12 @@ of all time. Three things avoid it (`icache.h`, `icache.cc`):
   five starts of k3s tools 74% of all breaks were such ones, with about 600
   links to find again after each.
 
+A trace has two possible places in the index. With only one, about 100,000 traces
+in 2^20 places pushed each other out in 5% of the cases, and were decoded again
+each time. The second place makes `docker run` 7 to 11% faster, as much as an
+index four times as large. To test it, build with `ICACHE_ENTRIES=4096`: then
+nearly all places are taken.
+
 A code page at two addresses is now noticed when the ITLB learns an address, not
 by a lookup in 8 MiB at each jump to another page (`td_code_learned`).
 
@@ -411,6 +417,16 @@ A file is loaded completely when the guest writes to it. A snapshot holds
 only changed files, so a restored VM needs the function too. In a VM where
 Docker has just started, this takes 274 instead of 504 MB of memory, both
 changes together. Reading ahead made the start slower.
+
+With `Module.tdCacheFiles = true` the guest may also keep the contents of these
+files in its own memory (9p version 1 instead of 0). Without it each start of a
+program reads the head of its file from the host again. Small programs take 8 to
+11% less time and `docker run` 4 to 7%. Files that the guest or the emulator
+wrote are never cached. The guest needs `cache=2` or more in `rootflags`, and a
+kernel with `tinydock/netfs-append.patch`: Linux 6.18 does not drop the last
+page of a cached file when a program appends to it with O_APPEND, and those that
+have the file open read zeros instead of the new part. `tests/append.c` finds
+that; it needs files of the image that nothing has changed yet.
 
 ## Network
 

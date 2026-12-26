@@ -59,6 +59,9 @@ addToLibrary({
     buf >>>= 0;
     return Module.tdReadFile(UTF8ToString(url), offset, HEAPU8.subarray(buf, buf + count));
   },
+  // Module.tdCacheFiles: the guest may cache the contents of unchanged files of
+  // the root filesystem (see README.md for what its kernel needs).
+  td_cache_files: function () { return Module.tdCacheFiles ? 1 : 0; },
   // Root filesystem URL (malloc'd, or 0) and readiness, for wasm.cc.
   td_rootfs_url__deps: ['$stringToNewUTF8'],
   td_rootfs_url: function () {
