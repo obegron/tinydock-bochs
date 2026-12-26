@@ -1,0 +1,12 @@
+--- a/fs/netfs/direct_write.c
++++ b/fs/netfs/direct_write.c
+@@ -357,6 +357,9 @@
+ 	ret = generic_write_checks(iocb, from);
+ 	if (ret <= 0)
+ 		goto out;
++	/* O_APPEND has moved the position, and the length can be shorter now. */
++	pos = iocb->ki_pos;
++	end = pos + iov_iter_count(from) - 1;
+ 	ret = file_remove_privs(file);
+ 	if (ret < 0)
+ 		goto out;

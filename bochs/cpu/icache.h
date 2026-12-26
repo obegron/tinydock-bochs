@@ -257,13 +257,27 @@ public:
     return &(entry[hash(pAddr, fetchModeMask)]);
   }
 
+  // A trace whose place is taken by another one goes to a second place. With
+  // about 100,000 traces in 2^20 places, 5% would push each other out all the time
+  // otherwise. It is in the same 128 entries, where handleSMC looks, and never
+  // the place of the same address with another fetchModeMask, which has 6 bits.
+  // It is odd for the many traces at multiples of 16. driver.cjs knows it too.
+  BX_CPP_INLINE bxICacheEntry_c* second(bxICacheEntry_c *e) { return &entry[(e - entry) ^ 65]; }
+
+  // The place for a new trace. find_entry() has not found one for this address.
+  BX_CPP_INLINE bxICacheEntry_c* new_entry(bx_phy_address pAddr, unsigned fetchModeMask)
+  {
+    bxICacheEntry_c* e = get_entry(pAddr, fetchModeMask);
+    if (e->pAddr == BX_ICACHE_INVALID_PHY_ADDRESS || e->pAddr == pAddr) return e;
+    return second(e);
+  }
+
   BX_CPP_INLINE bxICacheEntry_c* find_entry(bx_phy_address pAddr, unsigned fetchModeMask)
   {
     bxICacheEntry_c* e = get_entry(pAddr, fetchModeMask);
-    if (e->pAddr != pAddr)
-       return NULL;
-
-    return e;
+    if (e->pAddr == pAddr) return e;
+    e = second(e);
+    return e->pAddr == pAddr ? e : NULL;
   }
 
   BX_CPP_INLINE void started(bx_phy_address pAddr)

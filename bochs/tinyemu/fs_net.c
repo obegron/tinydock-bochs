@@ -313,6 +313,8 @@ void file_buffer_read(FileBuffer *bs, size_t offset, uint8_t *buf,
    reads local files itself. Then an unchanged file needs no copy here: it stays
    REG_STATE_UNLOADED while it is open, until the guest writes to it. */
 extern int td_host_read(const char *url, double offset, uint8_t *buf, int count);
+/* May the guest cache such files? See inode_to_qid(). */
+extern int td_cache_files(void);
 
 static int host_read(FSINode *n, uint64_t offset, uint8_t *buf, int count)
 {
@@ -653,7 +655,12 @@ static void inode_to_qid(FSQID *qid, FSINode *n)
         qid->type = P9_QTSYMLINK;
     else
         qid->type = P9_QTFILE;
-    qid->version = 0; /* no caching on client */
+    /* With version 0 Linux does not cache what it reads. That is right for files
+       made or changed here, as the emulator writes some itself (commands and
+       their answers). The others are still as in the image, and the guest can
+       keep what it read of them if the host allows that. */
+    qid->version = n->type == FT_REG && n->u.reg.state != REG_STATE_LOCAL &&
+        td_cache_files();
     qid->path = n->inode_num;
 }
 
