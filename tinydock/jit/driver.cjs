@@ -24,6 +24,10 @@ const SPACE = 2 ** 40, addressOf = key => key % SPACE, modeOf = key => Math.floo
 // What runs all the time gets there at threshold / fade samples a second: change
 // both together. Fewer samples made first starts slower, not faster: most of what
 // they translated ran too seldom to be worth it.
+// flood: a large program that starts fills the memory for translated code again
+// and again, mostly with code that does not stay hot. So the threshold rises to
+// four times as much when that memory is 3/4 full (from 1/2 on) and this many
+// regions were asked for lately; with fewer of either it rises less (0: never).
 // nice: the priority of the helper thread (Linux). pending: modules that the
 // helper thread may have waiting. Translating starts when the guest gets this
 // share of a core, after settle measurements of 50 ms of work each, and when no
@@ -35,7 +39,7 @@ const SPACE = 2 ** 40, addressOf = key => key % SPACE, modeOf = key => Math.floo
 // when it is decoded (1: of programs, 2: all), delay lets results arrive this
 // many ms late, and links is the number of TLB flushes after which to start over.
 const DEFAULTS = { on: true, limit: 48, threshold: 6, budget: 1000000, batch: 8, maxInstructions: 400, nice: 10, share: 0.96, idle: 1, settle: 4, pending: 4,
-  thread: true, eager: 0, delay: 0, fade: 16000, links: 0xc0000000, log() {} };
+  thread: true, eager: 0, delay: 0, fade: 16000, flood: 500, links: 0xc0000000, log() {} };
 
 // CPU time of this thread in ms. Older versions of Node cannot tell: then the
 // guest counts as having a core for itself.
@@ -85,7 +89,7 @@ class Driver {
     this.busy = this.used = this.share = this.measured = 0; this.crowded = true; // see measure()
     this.cpus = new Cpus(); this.checked = performance.now(); this.load = undefined;
     this.places = []; this.retired = [];    // free places in the table, and those that old decoded code can still name
-    this.faded = performance.now();
+    this.faded = this.told = performance.now(); this.recent = 0; // see threshold()
     this.stats = { regions: 0, modules: 0, bytes: 0, generateMs: 0, compileMs: 0, guestInstructions: 0, blocks: 0, stepped: 0, rejected: 0, stale: 0, freed: 0, changed: 0, shared: 0, postponed: 0, restarts: 0, errors: 0 };
     M.tdJitTranslate = (low, high) => {
       if (this.inside || !this.on) return;
@@ -150,12 +154,13 @@ class Driver {
     const s = new Uint32Array(this.memory.buffer, this.samples, n * 2), hot = [];
     if (this.counts.size > KEYS) this.counts.clear();
     if (this.options.fade && performance.now() - this.faded > this.options.fade) this.fade();
+    const threshold = this.threshold();
     for (let i = 0; i < n; i++) {
       const key = s[2 * i] + s[2 * i + 1] * 2 ** 32, c = (this.counts.get(key) ?? 0) + 1;
       this.counts.set(key, c);
       // at samples 1, 2, 4 and so on: another VM can have other code there
       if (this.shared?.has(key) && !(c & (c - 1)) && !this.regions.has(key) && this.adopt(key)) continue;
-      if (this.crowded || c < this.options.threshold || this.asked.has(key)) continue;
+      if (this.crowded || c < threshold || this.asked.has(key)) continue;
       if (!this.regions.has(key)) hot.push(key);
       else { this.counts.delete(key); if (this.changed(key)) { hot.push(key); this.stats.changed++; } }
     }
@@ -164,6 +169,14 @@ class Driver {
       if (this.waiting.size >= this.options.pending) { this.stats.postponed += hot.length - i; break; }
       this.request(hot.slice(i, i + this.options.batch), !this.options.thread);
     }
+  }
+  // Samples that make code hot now: more of them when a lot is translated and little room is left.
+  threshold() {
+    const { threshold, flood, fade } = this.options, now = performance.now();
+    if (!flood) return threshold;
+    this.recent *= Math.exp((this.told - now) / (fade || 16000)); this.told = now;
+    const full = Math.min(1, Math.max(0, 4 * this.total / (this.options.limit * MB) - 2));
+    return threshold * (1 + 3 * full * Math.min(1, this.recent / flood));
   }
   // Half of the samples are forgotten from time to time. Otherwise a guest that
   // is almost idle collects enough of them for all it ever does, and translates
@@ -211,6 +224,7 @@ class Driver {
       requests.push({ key, pAddr, mode, data: this.memory.buffer.slice(p, p + head[0]) }); this.asked.add(key);
     }
     if (!requests.length) return;
+    this.recent += requests.length;
     const size = 8 + 64 * instructions, block = M._malloc(size) >>> 0;
     if (!block) { for (const r of requests) this.reject(r.key); return; }
     new DataView(this.memory.buffer).setBigUint64(block, 1n, true);
