@@ -520,11 +520,37 @@ enum {
   ERROR_SHADOW_STACK = 0x40,
 };
 
+// Page faults without longjmp(). It throws a WebAssembly exception, for which V8
+// needs about 2.5 us, half of what a page fault took. Whoever can return to
+// cpu_loop() by itself looks with td_try() first. When that finds a fault,
+// td_deliver() raises it and comes back. All else goes on to use longjmp().
+TdPageFault td_fault;
+
+// As translate_linear(), but TD_FAULTED in place of a page fault. Nothing that
+// the guest can see has happened then.
+bx_phy_address BX_CPU_C::td_try(bx_TLB_entry *entry, bx_address laddr, unsigned rw)
+{
+  td_fault.pending = false;
+  td_fault.trying = long_mode();
+#if BX_SUPPORT_VMX
+  if (BX_CPU_THIS_PTR in_vmx_guest) td_fault.trying = false;
+#endif
+#if BX_SUPPORT_SVM
+  if (BX_CPU_THIS_PTR in_svm_guest) td_fault.trying = false;
+#endif
+  bx_phy_address paddress = translate_linear(entry, laddr, USER_PL, rw);
+  td_fault.trying = false;
+  return paddress;
+}
+
 void BX_CPU_C::page_fault(unsigned fault, bx_address laddr, unsigned user, unsigned rw)
 {
-#if TD_JIT
-  if (td_jit_trying) { td_jit_trying = false; throw TdFault(); }
-#endif
+  // Only looked, see td_try(): translate_linear_long_mode() returns TD_FAULTED.
+  if (td_fault.trying) {
+    td_fault.trying = false; td_fault.pending = true;
+    td_fault.fault = fault; td_fault.laddr = laddr; td_fault.user = user; td_fault.rw = rw;
+    return;
+  }
   unsigned isWrite = rw & 1;
 
   Bit32u error_code = fault | (user << 2) | (isWrite << 1);
@@ -718,6 +744,9 @@ BX_CPP_INLINE Bit32u calculate_pat(Bit32u entry, Bit32u lpf_mask)
 #if BX_SUPPORT_X86_64
 
 // Translate a linear address to a physical address in long mode
+// Raises the fault. It comes back from page_fault() only when td_try() asked.
+#define TD_PAGE_FAULT(fault) { page_fault(fault, laddr, user, rw); return TD_FAULTED; }
+
 bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lpf_mask, Bit32u &pkey, unsigned user, unsigned rw)
 {
   bx_phy_address ppf = BX_CPU_THIS_PTR cr3 & BX_CR3_PAGING_MASK;
@@ -785,7 +814,7 @@ bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lp
     curr_entry = entry[leaf];
     int fault = check_entry_PAE(bx_paging_level[leaf], curr_entry, reserved, rw, &nx_fault);
     if (fault >= 0)
-      page_fault(fault, laddr, user, rw);
+      TD_PAGE_FAULT(fault);
 
     ppf = curr_entry & BX_CONST64(0x000ffffffffff000);
 
@@ -796,13 +825,13 @@ bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lp
     if (curr_entry & 0x80) {
       if (leaf > (BX_LEVEL_PDE + !!is_cpu_extension_supported(BX_ISA_1G_PAGES))) {
         BX_DEBUG(("long mode %s: PS bit set !", bx_paging_level[leaf]));
-        page_fault(ERROR_RESERVED | ERROR_PROTECTION, laddr, user, rw);
+        TD_PAGE_FAULT(ERROR_RESERVED | ERROR_PROTECTION);
       }
 
       ppf &= BX_CONST64(0x000fffffffffe000);
       if (ppf & offset_mask) {
          BX_DEBUG(("long mode %s: reserved bit is set: 0x" FMT_ADDRX64, bx_paging_level[leaf], curr_entry));
-         page_fault(ERROR_RESERVED | ERROR_PROTECTION, laddr, user, rw);
+         TD_PAGE_FAULT(ERROR_RESERVED | ERROR_PROTECTION);
       }
 
       lpf_mask = (Bit32u) offset_mask;
@@ -824,7 +853,7 @@ bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lp
       if (user) {
         if (BX_CPU_THIS_PTR pkru & (1<<(pkey*2))) {
           BX_ERROR(("protection key access not allowed PKRU=%x pkey=%d", BX_CPU_THIS_PTR pkru, pkey));
-          page_fault(ERROR_PROTECTION | ERROR_PKEY, laddr, user, rw);
+          TD_PAGE_FAULT(ERROR_PROTECTION | ERROR_PKEY);
         }
       }
 
@@ -832,7 +861,7 @@ bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lp
       if (BX_CPU_THIS_PTR pkru & (1<<(pkey*2+1))) {
         if (isWrite && (user || BX_CPU_THIS_PTR cr0.get_WP())) {
           BX_ERROR(("protection key write not allowed PKRU=%x pkey=%d", BX_CPU_THIS_PTR pkru, pkey));
-          page_fault(ERROR_PROTECTION | ERROR_PKEY, laddr, user, rw);
+          TD_PAGE_FAULT(ERROR_PROTECTION | ERROR_PKEY);
         }
       }
     }
@@ -843,14 +872,14 @@ bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lp
       // check of accessDisable bit set
       if (BX_CPU_THIS_PTR pkrs & (1<<(pkey*2))) {
         BX_ERROR(("protection key access not allowed PKRS=%x pkey=%d", BX_CPU_THIS_PTR pkrs, pkey));
-        page_fault(ERROR_PROTECTION | ERROR_PKEY, laddr, user, rw);
+        TD_PAGE_FAULT(ERROR_PROTECTION | ERROR_PKEY);
       }
 
       // check of writeDisable bit set
       if (BX_CPU_THIS_PTR pkrs & (1<<(pkey*2+1))) {
         if (isWrite && BX_CPU_THIS_PTR cr0.get_WP()) {
           BX_ERROR(("protection key write not allowed PKRS=%x pkey=%d", BX_CPU_THIS_PTR pkrs, pkey));
-          page_fault(ERROR_PROTECTION | ERROR_PKEY, laddr, user, rw);
+          TD_PAGE_FAULT(ERROR_PROTECTION | ERROR_PKEY);
         }
       }
     }
@@ -866,7 +895,7 @@ bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lp
     bool shadow_stack_page = ((combined_access & BX_COMBINED_ACCESS_WRITE) != 0) && ((entry[leaf] & 0x40) != 0) && ((entry[leaf] & 0x02) == 0);
     if (!shadow_stack_page) {
       BX_DEBUG(("shadow stack access to not shadow stack page CA=%x entry=%lx\n", combined_access, Bit32u(entry[leaf] & 0xfff)));
-      page_fault(ERROR_PROTECTION, laddr, user, rw);
+      TD_PAGE_FAULT(ERROR_PROTECTION);
     }
 
     combined_access &= entry[leaf]; // U/S and R/W
@@ -874,7 +903,7 @@ bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lp
     // must be to shadow stack page, check that U/S match
     if ((combined_access & BX_COMBINED_ACCESS_USER) ^ (user << 2)) {
       BX_DEBUG(("shadow stack U/S access mismatch"));
-      page_fault(ERROR_PROTECTION, laddr, user, rw);
+      TD_PAGE_FAULT(ERROR_PROTECTION);
     }
     combined_access |= BX_COMBINED_SHADOW_STACK;
   }
@@ -888,18 +917,18 @@ bx_phy_address BX_CPU_C::translate_linear_long_mode(bx_address laddr, Bit32u &lp
                           (combined_access | (unsigned)isWrite);// bit 2,1,0
 
     if (!priv_check[priv_index] || nx_fault)
-      page_fault(ERROR_PROTECTION, laddr, user, rw);
+      TD_PAGE_FAULT(ERROR_PROTECTION);
   }
 
   if (BX_CPU_THIS_PTR cr4.get_SMEP() && rw == BX_EXECUTE && !user) {
     if (combined_access & BX_COMBINED_ACCESS_USER)
-      page_fault(ERROR_PROTECTION, laddr, user, rw);
+      TD_PAGE_FAULT(ERROR_PROTECTION);
   }
 
   // SMAP protections are disabled if EFLAGS.AC=1
   if (BX_CPU_THIS_PTR cr4.get_SMAP() && ! BX_CPU_THIS_PTR get_AC() && rw != BX_EXECUTE && ! user) {
     if (combined_access & BX_COMBINED_ACCESS_USER)
-      page_fault(ERROR_PROTECTION, laddr, user, rw);
+      TD_PAGE_FAULT(ERROR_PROTECTION);
   }
 
   if (BX_CPU_THIS_PTR cr4.get_PGE())
@@ -1408,8 +1437,10 @@ bx_phy_address BX_CPU_C::translate_linear(bx_TLB_entry *tlbEntry, bx_address lad
 
 #if BX_CPU_LEVEL >= 6
 #if BX_SUPPORT_X86_64
-    if (long_mode())
+    if (long_mode()) {
       paddress = translate_linear_long_mode(laddr, lpf_mask, pkey, user, rw);
+      if (paddress == TD_FAULTED) return TD_FAULTED;
+    }
     else
 #endif
       if (BX_CPU_THIS_PTR cr4.get_PAE())

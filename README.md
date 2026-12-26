@@ -1,3 +1,42 @@
+# tinydock-bochs
+
+This is a fork of the [Bochs](https://github.com/bochs-emu/Bochs) x86 PC emulator, built to
+WebAssembly for Node.js. It is the computer inside
+[tinydock](https://github.com/obegron/tinydock), which runs Linux with Docker in a Node.js
+process: no admin rights, no virtualization, nothing to install.
+
+**Why a fork?** Bochs is made to be accurate and complete. tinydock needs one kind of PC, a
+64-bit one that runs Linux and containers, and needs it to be fast in WebAssembly. So this fork
+changes Bochs in ways that only make sense for that:
+
+- **JIT.** Guest code that runs often is translated to WebAssembly while it runs.
+- **Faster interpreter.** Links between decoded instructions, a larger instruction cache, quicker
+  page walks and page faults.
+- **Snapshots.** A running computer can be saved and restored in less than a second.
+- **Devices for Linux guests.** VirtIO disk, network, console and shared files, and a direct boot
+  of a Linux kernel.
+
+The results must stay those of a real CPU. Tests compare instructions, flags and page faults with
+one, both with and without the JIT.
+
+**What it is not.** It is no general replacement for Bochs: only the WebAssembly build for
+tinydock is tested. To run other systems, or to debug one, use
+[Bochs](https://github.com/bochs-emu/Bochs) itself.
+
+- [tinydock/README.md](tinydock/README.md): how to build it, how it works, measurements, tests
+- [Releases](https://github.com/obegron/tinydock-bochs/releases): the files that tinydock downloads
+- Problems with this fork belong [here](https://github.com/obegron/tinydock-bochs/issues), not with
+  the Bochs developers.
+
+It builds on [ktock/Bochs](https://github.com/ktock/Bochs), the version made for
+[container2wasm](https://github.com/container2wasm/container2wasm), and on VirtIO devices from
+Fabrice Bellard's TinyEMU. Bochs and the changes here are under the GNU LGPL 2.1, the parts from
+TinyEMU under the MIT license.
+
+The original README of Bochs follows.
+
+---
+
 # Welcome to the Bochs IA-32 Emulator Project
 
 Bochs is a portable IA-32 (x86) PC emulator written in C++,

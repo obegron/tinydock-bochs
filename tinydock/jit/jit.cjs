@@ -95,6 +95,7 @@ const vector = items => { const n = []; uleb(n, items.length); return n.concat(.
 
 // Function indices: imports, then what all regions of a module share, then the regions.
 const SLOW_LINK = 0, PLACE = 1, SLOW_JUMP = 2, STEP = 3, LINK = 4, JUMP = 5, CALL = 6, REGIONS = 7, T_HANDLER = 0, T_STEP = 1, T_PLACE = 2, T_CALL = 3;
+const FAULT = 1024; // for PLACE, see td_jit_place()
 function buildModule(functions, shared) {
   const all = [...shared, ...functions], bodies = all.map(f => { const b = f.bytes(), n = []; uleb(n, b.length); return n.concat(b); });
   return Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
@@ -544,8 +545,13 @@ class Jit {
       if (link) { link.linked = true; c.own(copyOf(link)).returnCall(LINK); } else if (how === "exitHandler") c.i32(0).returnCall(JUMP); else c.op("return");
     };
     // The interpreter's handler runs instruction i and what follows.
-    const handOver = i => {
-      spill(); counted("exitHandler"); setRip(ripAt(i.end)); setPrevious(ripAt(i.offset)); count();
+    // fault: right after a PLACE that failed. It raises the page fault if that was
+    // why, and then the way goes back to the interpreter's loop.
+    const raise = () => c.i64(0).i32(FAULT).call(PLACE);
+    const handOver = (i, fault) => {
+      spill(); counted("exitHandler"); setPrevious(ripAt(i.offset)); count();
+      if (fault) { setRip(ripAt(i.offset)); raise().if(false).op("return").end(); }
+      setRip(ripAt(i.end));
       const copy = copyOf(i);
       c.own(copy).i32(this.handler(i)).returnCallIndirect(T_HANDLER);
     };
@@ -554,17 +560,19 @@ class Jit {
     // brings registers to memory (see leaveShared). L.left says which, and where.
     // A region that starts with i would only start again: its handler runs then.
     let left = 0, leftLabel;
-    const leaveAt = i => {
-      if (i.offset === r.start) { handOver(i); return; }
+    const leaveAt = (i, fault) => {
+      if (i.offset === r.start) { handOver(i, fault); return; }
       vspill(); spillFlags(); counted("leaves"); left |= dirty;
-      c.i64(BigInt(dirty) << 32n | BigInt(since) << 12n | BigInt(i.offset)).set(L.left).br(leftLabel); c.usesLeft = true;
+      c.i64((fault ? 1n << 48n : 0n) | BigInt(dirty) << 32n | BigInt(since) << 12n | BigInt(i.offset)).set(L.left).br(leftLabel); c.usesLeft = true;
     };
     const leaveShared = () => {
       for (let n = 0; n < 16; n++) if (left & 1 << n) c.get(L.left).i64(1n << BigInt(32 + n)).op("i64and").op("i64eqz").op("i32eqz").if().i32(o.regs + n * 8).get(R(n)).store(8).end();
       const rip = () => c.get(L.base).get(L.left).i64(4095).op("i64and").op("i64add");
       setRip(rip); setPrevious(rip);
       since = 0; live = true;
-      c.get(L.n).get(L.left).op("wrap").i32(12).op("i32shr_u").op("i32add").set(L.n); count(); c.op("return");
+      c.get(L.n).get(L.left).op("wrap").i32(12).op("i32shr_u").op("i32add").set(L.n); count();
+      c.get(L.left).i64(1n << 48n).op("i64and").op("i64eqz").op("i32eqz").if(); raise().op("drop").end();
+      c.op("return");
     };
     const limit = () => { if (loops) c.i32(o.countdown).load32().i32(o.icount).load32().i32(o.lastSync).load32().op("i32sub").op("i32sub").set(L.limit); };
     // Run the interpreter's handler of instruction i, and go on after it.
@@ -633,7 +641,7 @@ class Jit {
         const own = () => c.get(g.host).later(I32, () => at - g.min).op("i32add");
         c.get(g.host); if (aligned) { c.op("i32eqz"); own().i32(size - 1).op("i32and").op("i32or").op("i32eqz"); }
         c.if(true, I32); own();
-        c.else(); counted("alone"); address(i).i32(how).call(PLACE).tee(L.host).op("i32eqz").if(false); leaveAt(i.real ?? i); c.end();
+        c.else(); counted("alone"); address(i).i32(how).call(PLACE).tee(L.host).op("i32eqz").if(false); leaveAt(i.real ?? i, true); c.end();
         c.get(L.host).end().set(L.host);
         return;
       }
@@ -645,7 +653,7 @@ class Jit {
       c.if(true, I32).get(L.e).load(4, o.tlb + o.tlbHost).get(L.ea).i64(4095).op("i64and").op("i64or").op("wrap").tee(n.host).later(I32, own).op("i32add");
       c.else(); counted("fills");
       c.get(L.ea).later(I32, () => span() | (write ? 256 : 0)).call(PLACE).set(n.host);
-      c.get(L.ea).later(I64, own).op("i64add").i32(how).call(PLACE).tee(L.host).op("i32eqz").if(false); leaveAt(i.real ?? i); c.end();
+      c.get(L.ea).later(I64, own).op("i64add").i32(how).call(PLACE).tee(L.host).op("i32eqz").if(false); leaveAt(i.real ?? i, true); c.end();
       c.get(L.host).end().set(L.host);
     };
     const host = () => c.get(L.host);

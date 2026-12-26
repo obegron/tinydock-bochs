@@ -129,6 +129,20 @@ BX_FAST void slow_write(unsigned seg, Bit64u laddr, Bit8u value) { BX_CPU_THIS_P
 BX_FAST void slow_write(unsigned seg, Bit64u laddr, Bit16u value) { BX_CPU_THIS_PTR write_linear_word(seg, laddr, value); }
 BX_FAST void slow_write(unsigned seg, Bit64u laddr, BxPackedXmmRegister value) { BX_CPU_THIS_PTR write_linear_xmmword(seg, laddr, &value); }
 
+// False: the access is a page fault, which was raised. Else the usual way does it.
+static bool group_reach(Bit64u laddr, unsigned size, unsigned rw)
+{
+  bx_TLB_entry *entry = BX_DTLB_ENTRY_OF(laddr, 0);
+  if (entry->lpf == LPFOf(laddr) && (rw == BX_READ ? isReadOK(entry, USER_PL) : isWriteOK(entry, USER_PL))) return true;
+  if (PAGE_OFFSET(laddr) + size > 4096 || ! IsCanonical(laddr)) return true;
+#if BX_SUPPORT_ALIGNMENT_CHECK
+  if (BX_CPU_THIS_PTR alignment_check()) return true;
+#endif
+  if (BX_CPU_THIS_PTR td_try(entry, laddr, rw) != TD_FAULTED) return true;
+  BX_CPU_THIS_PTR td_deliver();
+  return false;
+}
+
 // ---- the handlers. Op supplies what the instruction does.
 
 template <class Op, bool last> BX_HALF void group_reg(bxInstruction_c *i)
@@ -147,6 +161,7 @@ template <class Op, bool indexed, bool last> BX_SLOW void group_load_slow(bxInst
 {
   typename Op::type value;
   GROUP_ENTER_SLOW(i);
+  if (! group_reach(group_address<indexed>(i), sizeof(value), BX_READ)) return;
   slow_read(i->seg(), group_address<indexed>(i), &value);
   Op::use(i, value);
   GROUP_LEAVE_SLOW(i);
@@ -167,6 +182,7 @@ template <class Op, bool indexed, bool last> BX_HALF void group_load(bxInstructi
 template <class Op, bool indexed, bool last> BX_SLOW void group_store_slow(bxInstruction_c *i)
 {
   GROUP_ENTER_SLOW(i);
+  if (! group_reach(group_address<indexed>(i), sizeof(typename Op::type), BX_WRITE)) return;
   slow_write(i->seg(), group_address<indexed>(i), (typename Op::type) Op::value(i));
   GROUP_LEAVE_SLOW(i);
   GROUP_NEXT(i, last);
@@ -207,6 +223,7 @@ BX_FAST bool group_stack_has_code(void)
 template <bool last> BX_SLOW void group_push_slow(bxInstruction_c *i)
 {
   GROUP_ENTER_SLOW(i);
+  if (! group_reach(RSP - 8, 8, BX_WRITE)) return;
   BX_CPU_THIS_PTR push_64(BX_READ_64BIT_REG(i->dst()));
   GROUP_LEAVE_SLOW(i);
   GROUP_NEXT(i, last);
@@ -226,6 +243,7 @@ template <bool last> BX_HALF void group_push(bxInstruction_c *i)
 template <bool last> BX_SLOW void group_pop_slow(bxInstruction_c *i)
 {
   GROUP_ENTER_SLOW(i);
+  if (! group_reach(RSP, 8, BX_READ)) return;
   BX_WRITE_64BIT_REG(i->dst(), BX_CPU_THIS_PTR pop_64());
   GROUP_LEAVE_SLOW(i);
   GROUP_NEXT(i, last);

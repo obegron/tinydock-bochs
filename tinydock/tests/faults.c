@@ -12,17 +12,21 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <ucontext.h>
-static uint64_t digest, faults, seed = 88172645463325252ull; static uint8_t *area; static int cure;
+static uint64_t digest, faults, seed = 88172645463325252ull; static uint8_t *area, *code; static int cure;
 static uint64_t rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; }
 static void mix(uint64_t v) { digest = (digest ^ v) * 0x100000001b3ull; digest ^= digest >> 29; }
 static uint64_t code_base;
 static void on_fault(int sig, siginfo_t *info, void *context) {
   ucontext_t *u = context; greg_t *g = u->uc_mcontext.gregs; faults++;
+  if (cure == 3) { // a page of code
+    mix(g[REG_RIP] - code_base); mix((uint64_t) info->si_addr - code_base); mix(g[REG_ERR]); mix(g[REG_RDI]); mix(sig);
+    mprotect(code, 12288, PROT_READ | PROT_WRITE | PROT_EXEC); return;
+  }
   // RAX to R15 as the instructions left them. RSP, RDI and RSI hold addresses.
   static const int regs[] = { REG_RAX, REG_RBX, REG_RCX, REG_RDX, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15 };
   for (unsigned n = 0; n < 12; n++) mix(g[regs[n]]);
   mix(g[REG_RSI] - (uint64_t) area); mix(g[REG_EFL] & 0x8d5); mix(g[REG_RIP] - code_base); mix(sig);
-  mix(sig == SIGSEGV && info->si_addr ? (uint64_t) info->si_addr - (uint64_t) area : 0);
+  mix(sig == SIGSEGV && info->si_addr ? (uint64_t) info->si_addr - (uint64_t) area : 0); mix(g[REG_ERR]);
   if (u->uc_mcontext.fpregs) for (int n = 0; n < 4; n++) for (int k = 0; k < 4; k++) mix(u->uc_mcontext.fpregs->_xmm[n].element[k]);
   if (cure == 0) mprotect(area + 4096, 4096, PROT_READ | PROT_WRITE);      // the page
   else if (cure == 1) g[REG_RSI] = (uint64_t) area + 256;                  // the address
@@ -66,6 +70,24 @@ static uint64_t __attribute__((noinline)) odd_returns(uint64_t x) {
   uint64_t r; __asm__ volatile( // to an address from the stack, past the caller's code, with an operand, and out of two calls at once
     "lea 1f(%%rip), %%rcx; push %%rcx; ret; ud2; 1: add $3, %%rax; call 2f; add $100, %%rax; jmp 3f; 2: addq $4, (%%rsp); ret; ud2; 3: call 4f; jmp 6f; 4: call 5f; ud2; 5: add $8, %%rsp; add $9, %%rax; ret; 6: push %%rcx; call 7f; jmp 8f; 7: inc %%rax; ret $8; 8: lea 9f(%%rip), %%rcx; call *%%rcx; add $5, %%rax; jmp 10f; 9: xor $0x55, %%rax; ret; 10:"
     : "=a"(r) : "0"(x) : "rcx", "cc", "memory"); return r; }
+// Code that is missing when the CPU gets there: by a call, by running on from the
+// page before, and in the middle of an instruction that crosses the pages.
+static void __attribute__((noinline)) fetches(void)
+{
+  static const uint8_t wide[] = { 0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 0x48, 0x01, 0xf8, 0xc3 }; // mov $..., %rax; add %rdi, %rax; ret
+  static const int starts[] = { 4096, 4096 - 3, 4096 - 10, 4096 - 40, 4096 + 100, 64 };
+  code = mmap(0, 12288, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  cure = 3; code_base = (uint64_t) code;
+  for (int s = 0; s < 6; s++) {
+    memset(code, 0x90, 12288); memcpy(code + starts[s] + (s == 3 ? 40 : 0), wide, sizeof wide);
+    uint64_t (*volatile call)(uint64_t) = (uint64_t (*)(uint64_t)) (code + starts[s]);
+    for (int n = 0; n < 4000; n++) {
+      if (n % 5 == 0) mprotect(code + (n % 3 && starts[s] + 14 > 4096 ? 4096 : 0), 4096, n % 2 ? PROT_NONE : PROT_READ);
+      mix(call(n));
+    }
+  }
+  mix(faults); munmap(code, 12288);
+}
 #define DONE(name) printf("%-18s %016lx\n", name, digest); fflush(stdout); digest = 0xcbf29ce484222325ull;
 int main(void)
 {
@@ -75,7 +97,7 @@ int main(void)
   EACH(page, 0, PAGE) EACH(cross, 0, CROSS) EACH(canonical, 1, ODD)
   SEVERAL(page, 0, PAGE) SEVERAL(cross, 0, CROSS) SEVERAL(near, 0, NEAR) SEVERAL(canonical, 1, ODD)
   FAULT(movdqa, "movdqa (%%rsi), %%xmm3", 2, LOW) FAULT(storedqa, "movdqa %%xmm0, (%%rsi)", 2, LOW) FAULT(pxor, "pxor (%%rsi), %%xmm3", 2, LOW)
-  digest = 0xcbf29ce484222325ull;
+  digest = 0xcbf29ce484222325ull; fetches(); DONE("fetches")
   for (int n = 0; n < 3000; n++) mix(deep(n % 90, n)); DONE("deep") for (int n = 0; n < 200; n++) mix(twice(n % 14, n)); DONE("twice")
   for (volatile int n = 0; n < 3000; n++) { int v = setjmp(back); if (v) mix(v); else mix(far(n % 50, n)); } DONE("longjmp")
   table[0] = f0; table[1] = f1; table[2] = f2; table[3] = f3; uint64_t x = 1; for (int n = 0; n < 60000; n++) x = table[(x >> 5 ^ n) & 3](x, n) + 1; mix(x); DONE("indirect")

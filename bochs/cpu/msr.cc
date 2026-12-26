@@ -161,6 +161,13 @@ bool BX_CPP_AttrRegparmN(2) BX_CPU_C::rdmsr(Bit32u index, Bit64u *msr)
 #endif
       break;
 
+    case BX_MSR_IA32_MISC_ENABLE:
+      // Bit 0: REP MOVS and REP STOS are fast. Without it Linux ignores that CPUID
+      // says so, and clears and copies pages with loops. Bits 11 and 12: there is
+      // no branch trace storage and no PEBS. Writes are ignored.
+      val64 = 0x1801;
+      break;
+
     case BX_MSR_TSC_ADJUST:
       if (! is_cpu_extension_supported(BX_ISA_TSC_ADJUST)) {
         BX_ERROR(("RDMSR BX_MSR_TSC_ADJUST: TSC_ADJUST is not enabled in the cpu model"));
