@@ -91,7 +91,8 @@ interpreter's own handlers.
   for one code page at two addresses, `blocks.c` for REP MOVS and REP STOS.
 - `tests/faults.c` compares registers, flags and memory with a real CPU when
   instructions in hot code fault, and for unusual calls and returns, such as
-  `longjmp`, switched stacks and signals.
+  `longjmp`, switched stacks and signals. It also compares the error code of
+  each fault, and calls code whose page is missing.
 - `tests/x87.c` compares all x87 instructions with a real CPU. The other checks do
   not cover them, and `0 % 60` was NaN in JavaScript up to v0.11.0: the compiler
   turned a call into a jump that it must not. `tests/tail-calls.sh` finds such
@@ -228,6 +229,21 @@ by a lookup in 8 MiB at each jump to another page (`td_code_learned`).
 `td_walks` in `paging.cc` keeps the three upper levels of recent page walks, as
 processors do. A TLB miss then reads one entry instead of four. All flushes and
 each INVLPG drop them.
+
+### Page faults
+
+Bochs leaves an instruction that faults with `longjmp`, which throws a
+WebAssembly exception. V8 needs about 2.5 us for one: it makes an exception
+object, looks for the source position and walks the stack. So most page faults
+do without. `td_try()` (`cpu/paging.cc`) walks the page tables as usual, but
+comes back when that ends in a fault, and `td_deliver()` raises it and returns
+to the main loop. Translated code, the instructions of `cpu/fast64.cc` and
+the fetching of code use it. All others still use `longjmp`. While many small
+programs start, these are 6 to 12% of the page faults.
+
+The guest can read the register IA32_MISC_ENABLE. Without it Linux takes REP
+MOVS and REP STOS for slow, and clears and copies pages with loops of single
+instructions.
 
 Together these took 10% off the time of five tools of k3s started once each
 (20.1 to 18.2 s, two snapshots of each version, three runs per snapshot). A warm

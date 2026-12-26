@@ -32,6 +32,7 @@ enum MSR_Register {
   BX_MSR_IA32_PRED_CMD          = 0x049,
   BX_MSR_IA32_ARCH_CAPABILITIES = 0x10a,
   BX_MSR_IA32_FLUSH_CMD         = 0x10b,
+  BX_MSR_IA32_MISC_ENABLE       = 0x1a0,
 
 #if BX_CPU_LEVEL >= 6
   BX_MSR_SYSENTER_CS  = 0x174,

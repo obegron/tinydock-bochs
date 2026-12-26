@@ -898,9 +898,9 @@ struct BxExceptionInfo exceptions_info[BX_CPU_HANDLED_EXCEPTIONS] = {
 // error_code: if exception generates and error, push this error code
 void BX_CPU_C::exception(unsigned vector, Bit16u error_code)
 {
-#if TD_JIT
-  if (td_jit_trying) { td_jit_trying = false; throw TdFault(); }
-#endif
+  // For this one only: another that it causes ends in cpu_loop() as usual.
+  bool come_back = td_fault.deliver;
+  td_fault.deliver = false;
   unsigned exception_type = 0;
   unsigned exception_class = BX_EXCEPTION_CLASS_FAULT;
   bool push_error = false;
@@ -1008,5 +1008,6 @@ void BX_CPU_C::exception(unsigned vector, Bit16u error_code)
 
   BX_CPU_THIS_PTR last_exception_type = 0; // error resolved
 
+  if (come_back) return; // to td_deliver()
   longjmp(BX_CPU_THIS_PTR jmp_buf_env, 1); // go back to main decode loop
 }

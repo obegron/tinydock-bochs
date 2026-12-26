@@ -809,6 +809,15 @@ struct bx_cpu_statistics;
 
 #include "cpuid.h"
 
+// see td_try() in paging.cc
+struct TdPageFault {
+  bool trying, pending, deliver; // look only; found one; raise it and come back
+  Bit32u fault, user, rw;
+  Bit64u laddr;
+};
+extern TdPageFault td_fault;
+const bx_phy_address TD_FAULTED = ~(bx_phy_address) 0;
+
 class BOCHSAPI BX_CPU_C : public logfunctions {
 
 public: // for now...
@@ -4383,7 +4392,7 @@ public: // for now...
 #if BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS && BX_ENABLE_TRACE_LINKING
   BX_SMF void linkTrace(bxInstruction_c *i) BX_CPP_AttrRegparmN(1);
 #endif
-  BX_SMF void prefetch(void);
+  BX_SMF bool prefetch(bool may_return = false);
   BX_SMF void updateFetchModeMask(void);
   BX_SMF BX_CPP_INLINE void invalidate_prefetch_q(void)
   {
@@ -4585,6 +4594,8 @@ public: // for now...
   BX_SMF int access_read_linear(bx_address laddr, unsigned len, unsigned curr_pl, unsigned xlate_rw, Bit32u ac_mask, void *data);
   BX_SMF int access_write_linear(bx_address laddr, unsigned len, unsigned curr_pl, unsigned xlate_rw, Bit32u ac_mask, void *data);
   BX_SMF void page_fault(unsigned fault, bx_address laddr, unsigned user, unsigned rw);
+  BX_SMF bx_phy_address td_try(bx_TLB_entry *entry, bx_address laddr, unsigned rw);
+  BX_SMF void td_deliver(void);
 
   BX_SMF void access_read_physical(bx_phy_address paddr, unsigned len, void *data);
   BX_SMF void access_write_physical(bx_phy_address paddr, unsigned len, void *data);

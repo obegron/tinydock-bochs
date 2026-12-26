@@ -65,7 +65,6 @@ static bool attach(TdRegion *r, bxICacheEntry_c *entry)
 // Calls that compiled code made as real calls and that still wait: where each
 // goes on. A RET to that place returns to it. cpu_loop() starts at 0 again.
 Bit32u td_jit_depth;
-bool td_jit_trying; // exception() throws a TdFault then, and does no more
 static Bit64u waiting[32];
 
 // For tests: translate every trace when it is decoded. 1: user code, 2: all.
@@ -124,17 +123,21 @@ extern "C" {
 // Compiled code asks for the place of an operand when it is not a plain TLB hit.
 // how: size, 256 write, 512 aligned. This fills the TLB. 0: the interpreter must
 // run the instruction, as it can fault, crosses pages, is not in RAM or changes
-// code. Nothing has happened then that the guest could see.
+// code. Nothing has happened then that the guest could see. With 1024 in how, right
+// after such a 0: raises the page fault if that was the reason, and leaves 1.
 EMSCRIPTEN_KEEPALIVE Bit32u td_jit_place(Bit64u laddr, Bit32u how)
 {
+  if (how & 1024) { // The region gave up. By a fault? Its registers are in memory now.
+    if (! td_fault.pending || BX_CPU_THIS_PTR async_event) return 0;
+    BX_CPU_THIS_PTR td_deliver();
+    return 1;
+  }
+  td_fault.pending = false;
   Bit32u size = how & 255, offset = PAGE_OFFSET(laddr);
   bool write = how & 256;
   if (offset + size > 4096 || ! IsCanonical(laddr) || (how & 512 && laddr & (size - 1))) return 0;
   bx_TLB_entry *entry = BX_DTLB_ENTRY_OF(laddr, 0);
-  td_jit_trying = true;
-  try { BX_CPU_THIS_PTR translate_linear(entry, laddr, USER_PL, write ? BX_WRITE : BX_READ); }
-  catch (const TdFault &) { return 0; }
-  td_jit_trying = false;
+  if (BX_CPU_THIS_PTR td_try(entry, laddr, write ? BX_WRITE : BX_READ) == TD_FAULTED) return 0;
   if (entry->lpf != LPFOf(laddr) || BX_CPU_THIS_PTR async_event) return 0;
   if (write) {
     Bit32u lines = 1 << (offset >> 7) | 1 << ((offset + size - 1) >> 7);
@@ -164,7 +167,7 @@ EMSCRIPTEN_KEEPALIVE void td_jit_dispatch(bxInstruction_c *i)
   }
   bx_address biased = RIP + BX_CPU_THIS_PTR eipPageBias;
   if (biased >= BX_CPU_THIS_PTR eipPageWindowSize) {
-    BX_CPU_THIS_PTR prefetch();
+    if (! BX_CPU_THIS_PTR prefetch(true)) return;
     if (BX_CPU_THIS_PTR async_event) return;
     biased = RIP + BX_CPU_THIS_PTR eipPageBias;
   }

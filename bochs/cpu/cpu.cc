@@ -81,6 +81,20 @@ extern void genDummyICacheEntry(bxInstruction_c *i);
 extern void ungroupInstruction(bxInstruction_c *i);
 #endif
 
+// The fault that td_try() found, with all registers as before the instruction,
+// except RIP. The caller returns to cpu_loop(), whose part after setjmp() is here.
+void BX_CPU_C::td_deliver(void)
+{
+  td_fault.pending = false;
+  td_fault.deliver = true;
+  page_fault(td_fault.fault, td_fault.laddr, td_fault.user, td_fault.rw);
+  BX_CPU_THIS_PTR icount++;
+  BX_SYNC_TIME_IF_SINGLE_PROCESSOR(0);
+  BX_CPU_THIS_PTR prev_rip = RIP;
+  BX_CPU_THIS_PTR speculative_rsp = false;
+  BX_CPU_THIS_PTR async_event |= BX_ASYNC_EVENT_STOP_TRACE;
+}
+
 int BX_CPU_C::cpu_loop(void)
 {
   // jmp_buf_env.state = 0;
@@ -142,7 +156,7 @@ int BX_CPU_C::cpu_loop(void)
 #if BX_SUPPORT_HANDLERS_CHAINING_SPEEDUPS
     bxInstruction_c *i = getTrace();
 
-    for(;;) {
+    while (i) { // not when a page fault was raised instead
       TD_COUNT(Dispatch);
 #if TD_JIT
       if (++td_jit_dispatches == 0) td_jit_sample();
@@ -308,13 +322,14 @@ bxICacheEntry_c* BX_CPU_C::getICacheEntry(void)
   return entry;
 }
 
-// The same for the usual case that only the instructions are wanted.
+// The same for the usual case that only the instructions are wanted. NULL: there
+// was a page fault, see prefetch().
 bxInstruction_c* BX_CPU_C::getTrace(void)
 {
   bx_address eipBiased = RIP + BX_CPU_THIS_PTR eipPageBias;
 
   if (eipBiased >= BX_CPU_THIS_PTR eipPageWindowSize) {
-    prefetch();
+    if (! prefetch(true)) return NULL;
     eipBiased = RIP + BX_CPU_THIS_PTR eipPageBias;
   }
 
@@ -389,7 +404,7 @@ void BX_CPP_AttrRegparmN(1) BX_CPU_C::linkTrace(bxInstruction_c *i)
   bx_address eipBiased = RIP + BX_CPU_THIS_PTR eipPageBias;
   if (eipBiased >= BX_CPU_THIS_PTR eipPageWindowSize) {
     TD_COUNT(LinkPrefetch);
-    prefetch();
+    if (! prefetch(true)) return;
     // a code breakpoint in the new page
     if (BX_CPU_THIS_PTR async_event) return;
     eipBiased = RIP + BX_CPU_THIS_PTR eipPageBias;
@@ -657,7 +672,9 @@ void BX_CPP_AttrRegparmN(2) BX_CPU_C::repeat_ZF(bxInstruction_c *i, BxRepIterati
 //  * ROM boundary:             2k (dont care since we are only reading)
 //  * segment boundary:         any
 
-void BX_CPU_C::prefetch(void)
+// may_return: the caller returns to cpu_loop() when this leaves false. A page fault
+// was raised then, and RIP is in its handler.
+bool BX_CPU_C::prefetch(bool may_return)
 {
   bx_address laddr;
   unsigned pageOffset;
@@ -747,7 +764,12 @@ void BX_CPU_C::prefetch(void)
     fetchPtr = (Bit8u*) tlbEntry->hostPageAddr;
   }
   else {
-    bx_phy_address pAddr = translate_linear(tlbEntry, laddr, USER_PL, BX_EXECUTE);
+    bx_phy_address pAddr;
+    if (may_return) {
+      pAddr = td_try(tlbEntry, laddr, BX_EXECUTE);
+      if (pAddr == TD_FAULTED) { td_deliver(); return false; }
+    }
+    else pAddr = translate_linear(tlbEntry, laddr, USER_PL, BX_EXECUTE);
     BX_CPU_THIS_PTR pAddrFetchPage = PPFOf(pAddr);
   }
 
@@ -773,6 +795,7 @@ void BX_CPU_C::prefetch(void)
       }
     }
   }
+  return true;
 }
 
 #if BX_DEBUGGER || BX_GDBSTUB
