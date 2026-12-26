@@ -122,7 +122,7 @@ const CC = { O: 1, NO: 1, B: 1, NB: 1, Z: 1, NZ: 1, BE: 1, NBE: 1, S: 1, NS: 1, 
 // What an opcode is, from its name. null: not known here.
 function classify(name) {
   let m;
-  if (/^(NOP|ENDBRANCH64|PAUSE)$/.test(name) || /^NOP/.test(name)) return { k: "nop" };
+  if (/^(NOP|ENDBRANCH64|PAUSE)$/.test(name) || /^(NOP|PREFETCH)/.test(name)) return { k: "nop" };
   if ((m = /^J(\w+?)_J(b?)q$/.exec(name))) return m[1] === "MP" ? { k: "jmp" } : CC[m[1]] ? { k: "jcc", cc: m[1], reads: 1 } : null;
   if (name === "CALL_Jq") return { k: "call" };
   if (name === "CALL_Eq") return { k: "calli" };
@@ -131,6 +131,7 @@ function classify(name) {
   if (/^PUSH_Op64_(Id|sIb)$/.test(name)) return { k: "push", form: "I" };
   if (name === "LEAVE_Op64") return { k: "leave" };
   if (name === "CDQE") return { k: "cdqe" };
+  if (name === "CDQ" || name === "CQO") return { k: "cdq", size: name === "CDQ" ? 4 : 8 };
   if (name === "XCHG_ERXEAX" || name === "XCHG_RRXRAX") return { k: "xchg", size: name[5] === "E" ? 4 : 8 };
   // With 16 bits, the rest of the register stays.
   if ((m = /^(?:XOR|SUB)_(?:E([wdq])G\1|G([wdq])E\2)_ZERO_IDIOM$/.exec(name))) return { k: "zero", size: SIZES[m[1] ?? m[2]], writes: 1 };
@@ -888,6 +889,8 @@ class Jit {
         case "zero": { const z = temp(I64); c.i64(0).set(z); writeReg(i, i.dst, size, () => c.get(z)); flags = { k: "logic", size: 8, r: z }; return; }
         case "lea": address({ ...i, seg: 3 }); if (size === 4) trunc(4); c.set(R(i.dst)); return;
         case "cdqe": c.get(R(0)).op("i64ext32").set(R(0)); return;
+        case "cdq": // RDX gets the sign of EAX or RAX
+          c.get(R(0)); if (size === 4) c.op("i64ext32"); c.i64(63).op("i64shr_s"); trunc(size); c.set(R(2)); return;
         case "xchg": { const t = temp(I64); readReg(i, i.dst, size).set(t); readReg(i, i.src, size).set(R(i.dst)); c.get(t).set(R(i.src)); return; }
         case "mov":
           if (form === "Iq") { c.i64(i.iq).set(R(i.dst)); return; }
@@ -1237,6 +1240,7 @@ class Jit {
       case "pop": read(4); write(4); write(i.dst); break;
       case "leave": read(5); write(4); write(5); break;
       case "cdqe": read(0); write(0); break;
+      case "cdq": read(0); write(2); break;
       case "xchg": read(i.dst); read(i.src); write(i.dst); write(i.src); break;
       case "call": case "ret": read(4); write(4); break;
       case "calli": if (i.reg) read(i.dst); read(4); write(4); break;

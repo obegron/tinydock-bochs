@@ -446,6 +446,16 @@ and flush prior writes for flush (4). The buffer belongs to WASM and is
 valid only during the call. Return 0 for success, 1 for an I/O failure
 or 2 for an unsupported operation.
 
+A flush need not hold up the VM. If the build has `Module._td_block_done`,
+`request` may return -1 for a flush (4), and only for that. `offset` is then
+the number of the flush. When the data is on the disk, call
+`Module._td_block_done(number, status)` between two calls of `td_run()`, with
+status 0 or 1, and wake the VM if it sleeps. Meanwhile the guest runs on, and
+only the program that asked for the flush waits. Before you save the memory or
+put an older one back, wait until every flush is done. Ghost with MySQL gave
+its first answer after 408 s instead of 523 s with `fdatasyncSync`, and
+PostgreSQL ran as fast as before.
+
 The single split queue allows 16 descriptors including a separate header
 and status byte, with up to 64 KiB per payload segment. Transfers run in
 order. The Node host must enforce capacity and propagate file errors.
