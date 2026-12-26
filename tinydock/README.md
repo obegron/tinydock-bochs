@@ -245,6 +245,10 @@ The guest can read the register IA32_MISC_ENABLE. Without it Linux takes REP
 MOVS and REP STOS for slow, and clears and copies pages with loops of single
 instructions.
 
+Together these make programs that touch much new memory 20 to 26% faster (300 MB
+in 0.65 instead of 0.88 s). Starts of small processes, SQL, the first start of
+PostgreSQL and `docker load` take the same time as before.
+
 Together these took 10% off the time of five tools of k3s started once each
 (20.1 to 18.2 s, two snapshots of each version, three runs per snapshot). A warm
 database job took the same time as before, eight SQL files in restored VMs 3 to 4%
