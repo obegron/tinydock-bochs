@@ -653,7 +653,10 @@ static void inode_to_qid(FSQID *qid, FSINode *n)
         qid->type = P9_QTSYMLINK;
     else
         qid->type = P9_QTFILE;
-    qid->version = 0; /* no caching on client */
+    /* 0: Linux does not cache what it reads. That is right for files made or
+       changed here, as the emulator writes some itself (commands and their
+       answers). The others still are as in the image, and it may keep them. */
+    qid->version = n->type == FT_REG && n->u.reg.state != REG_STATE_LOCAL;
     qid->path = n->inode_num;
 }
 
