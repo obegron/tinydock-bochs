@@ -416,7 +416,7 @@ class Jit {
     if (!r) return null;
     this.analyse(r); this.flagsDead(r); this.placeRegisters(r);
     const c = new Code(1), o = this.o; c.memory = this.block;
-    const L = { base: c.local(I64), n: c.local(I32), limit: c.local(I32), access: c.local(I32), fr: c.local(I64), fa: c.local(I64), ea: c.local(I64), t: c.local(I64), e: c.local(I32), host: c.local(I32), left: c.local(I64) };
+    const L = { base: c.local(I64), n: c.local(I32), limit: c.local(I32), access: c.local(I32), fr: c.local(I64), fa: c.local(I64), ea: c.local(I64), t: c.local(I64), e: c.local(I32), page: c.local(I64), host: c.local(I32), left: c.local(I64) };
     const reg = Array(16).fill(-1);
     const R = n => { if (!(n >= 0 && n < 16)) throw new Error("register " + n); if (reg[n] < 0) reg[n] = c.local(I64); return reg[n]; };
     let writesFlags = false, loops = false, memoryUsed = false;
@@ -604,11 +604,14 @@ class Jit {
     // V8 (14.6) loads a value twice when it is only used by one comparison, AND
     // or OR of its own size, so none of the loads here is used that way: 5% of
     // the time of a database job. An invalid entry has the address -1, which
-    // can be within the range below, but allows no access.
+    // can be within the range below, but allows no access. The page of a device
+    // allows it, and has 0x800 in its address: its upper half is within the range
+    // too. Only its host address, 0, tells.
     const lookup = (size, write) => {
       c.get(L.ea).op("wrap").i32(7).op("i32shr_u").i32((o.tlbCount - 1) * 32).op("i32and").tee(L.e);
       c.load(8, o.tlb).get(L.ea).op("i64sub").later(I64, () => 4096 - size()).op("i64add").later(I64, () => 4096 - size()).op("i64le_u");
       c.get(L.e).load(4, o.tlb + o.tlbAccess).get(L.access).op("extend_u").i64(write ? 2 : 0).op("i64shl").op("i64and").i64(0).op("i64ne").op("i32and");
+      c.get(L.e).load(4, o.tlb + o.tlbHost).tee(L.page).i64(0).op("i64ne").op("i32and");
       if (write) c.get(L.e).load(8, o.tlb + o.tlbPpf).i64(12).op("i64shr_u").op("wrap").i32(0xfffff).op("i32and").i32(2).op("i32shl").load(4, o.stamps).op("i64eqz").op("i32and");
       return c;
     };
@@ -650,7 +653,7 @@ class Jit {
       address(i).later(I64, () => -own()).op("i64add").set(L.ea);
       lookup(span, write);
       if (aligned) c.get(L.ea).op("wrap").later(I32, own).op("i32add").i32(size - 1).op("i32and").op("i32eqz").op("i32and");
-      c.if(true, I32).get(L.e).load(4, o.tlb + o.tlbHost).get(L.ea).i64(4095).op("i64and").op("i64or").op("wrap").tee(n.host).later(I32, own).op("i32add");
+      c.if(true, I32).get(L.page).get(L.ea).i64(4095).op("i64and").op("i64or").op("wrap").tee(n.host).later(I32, own).op("i32add");
       c.else(); counted("fills");
       c.get(L.ea).later(I32, () => span() | (write ? 256 : 0)).call(PLACE).set(n.host);
       c.get(L.ea).later(I64, own).op("i64add").i32(how).call(PLACE).tee(L.host).op("i32eqz").if(false); leaveAt(i.real ?? i, true); c.end();

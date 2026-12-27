@@ -89,6 +89,10 @@ interpreter's own handlers.
   loops and compares them with a model, without a VM; 4,000 take 11 s. The C
   programs in `tests/` run in a guest: `stale.c` for code that changes, `alias.c`
   for one code page at two addresses, `blocks.c` for REP MOVS and REP STOS.
+  It also gives the page's TLB entry the form it has for a device: 0x800 in the
+  address and no host address. From 0.12.0 to 0.22.0 translated code took the
+  upper half of such a page for memory of the emulator, so text on the VGA
+  console could overwrite it.
 - `tests/faults.c` compares registers, flags and memory with a real CPU when
   instructions in hot code fault, and for unusual calls and returns, such as
   `longjmp`, switched stacks and signals. It also compares the error code of
