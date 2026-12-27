@@ -75,7 +75,7 @@ interpreter's own handlers.
   first, and up to 1 s when there are 2,000 regions already. V8 puts the code of each
   module in a place of its own, and going from one to another costs time. With one
   module for each time slice there were 3 regions in each. Now 200 small processes
-  take about 10% less time, and starting five tools of k3s 4% less. With 256
+  take 10 to 15% less time, and starting five tools of k3s about 2% less. With 256
   regions first starts became slower, since all of them wait for the last.
 - V8's first compiler keeps all locals of a function on the stack and clears them at
   each entry. So temporary ones share places (`temp` and `assign()` in `jit.cjs`): 23
