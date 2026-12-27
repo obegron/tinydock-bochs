@@ -148,7 +148,9 @@ function pack(prog) {
 }
 let ref, copies, jitErr = null, why = "", loopsSeen = 0;
 const tlbEntry = A.tlb + Number(LIN >> 12n & 1023n) * 32;
-const tlb = on => { p(tlbEntry, on ? LIN : M64); p(tlbEntry + 8, PPF); dv.setUint32(tlbEntry + 16, HOST, true); dv.setUint32(tlbEntry + 20, 0xf, true); };
+// The entry for the page: 0 invalid, 1 and 2 valid, 3 as Bochs keeps a page of a
+// device: no host address, 0x800 in the address, and all access allowed.
+const tlb = n => { p(tlbEntry, n === 3 ? LIN | 0x800n : n ? LIN : M64); p(tlbEntry + 8, PPF); dv.setUint32(tlbEntry + 16, n === 3 ? 0 : HOST, true); dv.setUint32(tlbEntry + 20, 0xf, true); };
 const stats = { checks: 0, places: 0, refused: 0, steps: 0, exits: 0, left: 0, instructions: 0 };
 function check(where, prev) {
   stats.checks++; const n = Number(g(A.icount) - 1000n);
@@ -160,14 +162,15 @@ function check(where, prev) {
   for (let r = 0; r < 4; r++) { const x = g(A.xmm + r * 32) | g(A.xmm + r * 32 + 8) << 64n; if (x !== ref.x[r]) bad.push(`xmm${r}`); }
   const rip = Number(g(prev ? A.prevRip : A.rip) - RIPBASE); if (rip !== ref.rip) bad.push(`rip ${rip} want ${ref.rip}`);
   if (Buffer.compare(new Uint8Array(mem.buffer, HOST, 4096), ref.m)) { const m = new Uint8Array(mem.buffer, HOST, 4096); bad.push(`mem ${m.findIndex((x, k) => x !== ref.m[k])}`); }
+  const low = new Uint8Array(mem.buffer, 0, 4096), hit = low.findIndex(x => x); if (hit >= 0) { low.fill(0); bad.push(`the host's own memory was written at ${hit}`); }
   if (bad.length) throw new Error(`${where} at count ${n}: ${bad.join(", ")}`);
 }
 const toMem = () => { for (let r = 0; r < 16; r++) p(A.regs + r * 8, ref.r[r]); encode(ref.f); for (let r = 0; r < 4; r++) { p(A.xmm + r * 32, ref.x[r]); p(A.xmm + r * 32 + 8, ref.x[r] >> 64n); } new Uint8Array(mem.buffer, HOST, 4096).set(ref.m); };
 const handler = copy => { stats.steps++; check("handler", true); const i = copies.get(copy); const j = ref.step(); if (i !== j) throw new Error(`handler of ${i?.n} want ${j.n}`);
-  toMem(); p(A.rip, RIPBASE + BigInt(ref.rip)); p(A.prevRip, RIPBASE + BigInt(ref.rip)); p(A.icount, g(A.icount) + 1n); if (i.t === "end") dv.setUint32(A.asyncEvent, 1, true); else tlb(pick(3)); };
+  toMem(); p(A.rip, RIPBASE + BigInt(ref.rip)); p(A.prevRip, RIPBASE + BigInt(ref.rip)); p(A.icount, g(A.icount) + 1n); if (i.t === "end") dv.setUint32(A.asyncEvent, 1, true); else tlb(pick(4)); };
 // Where the operand at la is, or 0: the region is left before the instruction then,
 // and the check after it compares all registers, flags and memory.
-const place = (la, how) => { stats.places++; const o = Number(BigInt.asUintN(64, la) - LIN); tlb(pick(3)); if (o >= 0 && o + (how & 255) <= 4096 && pick(8)) return HOST + o; stats.refused++; return 0; };
+const place = (la, how) => { stats.places++; const o = Number(BigInt.asUintN(64, la) - LIN); tlb(pick(4)); if (o >= 0 && o + (how & 255) <= 4096 && pick(8)) return HOST + o; stats.refused++; return 0; };
 const leave = () => { stats.exits++; };
 // a module that turns the JS handler into one for the table
 const tramp = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,0x61,0x73,0x6d,1,0,0,0, 1,5,1,0x60,1,0x7f,0, 2,7,1,1,0x65,1,0x68,0,0, 3,2,1,0, 7,5,1,1,0x66,0,1, 10,8,1,6,0,0x20,0,0x10,0,0x0b])), { e: { h: handler } });
@@ -186,7 +189,7 @@ for (let k = 0; k < count; k++) {
     for (let r = 0; r < 16; r++) ref.r[r] = pick(3) ? rnd() >> BigInt(pick(64)) : [0n, 1n, M64, 1n << 63n, 0x7fffffffn, 0x80000000n, 0xffffffffn, (1n << 63n) - 1n][pick(8)];
     ref.r[14] = LIN; ref.r[15] = LIN + 1500n; ref.r[4] = LIN + 3000n; for (let r = 0; r < 4; r++) ref.x[r] = rnd() | rnd() << 64n; for (let b = 0; b < 4096; b += 8) ref.st(b, 8, rnd());
     ref.f = { c: pick(2), p: pick(2), a: pick(2), z: pick(2), s: pick(2), o: pick(2) }; toMem();
-    p(A.icount, 1000n); p(A.lastSync, 1000n); dv.setUint32(A.countdown, 1 + pick(400), true); dv.setUint32(A.asyncEvent, 0, true); dv.setUint8(A.userPl, 1); dv.setUint32(A.alignMask, 0, true); dv.setUint32(A.linkStamp, 7, true); tlb(pick(3));
+    p(A.icount, 1000n); p(A.lastSync, 1000n); dv.setUint32(A.countdown, 1 + pick(400), true); dv.setUint32(A.asyncEvent, 0, true); dv.setUint8(A.userPl, 1); dv.setUint32(A.alignMask, 0, true); dv.setUint32(A.linkStamp, 7, true); tlb(pick(4));
     const first = prog.list[0]; p(A.rip, RIPBASE + BigInt(first.off + first.len)); p(A.prevRip, RIPBASE + BigInt(first.off));
     inst.exports.f0(0); check("exit", false); stats.instructions += ref.n;
     const over = ref.n - dv.getUint32(A.countdown, true); if (over > 200) throw new Error("ran too long: " + over);
