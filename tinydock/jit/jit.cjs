@@ -32,12 +32,16 @@ const LOAD = { 1: 0x31, 2: 0x33, 4: 0x35, 8: 0x29 }, STORE = { 1: 0x3c, 2: 0x3d,
 const ALIGN = { 1: 0, 2: 1, 4: 2, 8: 3 };
 
 class Code {
-  constructor(params) { this.b = []; this.locals = []; this.params = params; this.depth = 0; this.hints = []; this.gaps = []; this.free = { [I32]: [], [I64]: [] }; }
+  constructor(params) { this.b = []; this.locals = []; this.params = params; this.depth = 0; this.hints = []; this.gaps = []; this.uses = []; this.temps = new Set(); this.loops = []; this.open = []; }
   local(type) { this.locals.push(type); return this.params + this.locals.length - 1; }
+  // A local that is written before each use of it, and not kept from one turn of a
+  // loop to the next: others can have its place before and after, see assign().
+  temp(type) { const l = this.local(type); this.temps.add(l); return l; }
+  use(op, l) { this.b.push(op); this.uses.push(this.b.length, l); return this; } // the number comes in bytes()
   op(name) { const o = O[name]; if (o === undefined) throw new Error("op " + name); this.b.push(o); return this; }
-  get(l) { this.b.push(0x20); uleb(this.b, l); return this; }
-  set(l) { this.b.push(0x21); uleb(this.b, l); return this; }
-  tee(l) { this.b.push(0x22); uleb(this.b, l); return this; }
+  get(l) { return this.use(0x20, l); }
+  set(l) { return this.use(0x21, l); }
+  tee(l) { return this.use(0x22, l); }
   i32(n) { this.b.push(0x41); sleb(this.b, n | 0); return this; }
   i64(n) { this.b.push(0x42); sleb(this.b, BigInt.asIntN(64, BigInt(n))); return this; }
   // A place in the memory of the module: a constant, or for a module that VMs
@@ -63,29 +67,52 @@ class Code {
   fill() {
     for (let n = 0; n < this.gaps.length; n += 2) { const v = this.gaps[n + 1](); this.b[this.gaps[n]] = v & 127 | 128; this.b[this.gaps[n] + 1] = v >> 7 & 127; }
   }
-  if(likely, type = VOID) { if (likely !== undefined) this.hints.push(this.b.length, likely ? 1 : 0); this.b.push(0x04, type); this.depth++; return this; }
+  if(likely, type = VOID) { if (likely !== undefined) this.hints.push(this.b.length, likely ? 1 : 0); this.b.push(0x04, type); this.depth++; this.open.push(null); return this; }
   else() { this.b.push(0x05); return this; }
-  block() { this.b.push(0x02, VOID); this.depth++; return this; }
-  loop() { this.b.push(0x03, VOID); this.depth++; return this; }
-  end() { this.b.push(0x0b); this.depth--; return this; }
+  block() { this.b.push(0x02, VOID); this.depth++; this.open.push(null); return this; }
+  loop() { this.b.push(0x03, VOID); this.depth++; const l = { from: this.uses.length, to: 0 }; this.loops.push(l); this.open.push(l); return this; }
+  end() { this.b.push(0x0b); this.depth--; const l = this.open.pop(); if (l) l.to = this.uses.length; return this; }
   br(label) { this.b.push(0x0c); uleb(this.b, this.depth - label); return this; } // label: depth inside it
   call(f) { this.b.push(0x10); uleb(this.b, f); return this; }
   returnCall(f) { this.b.push(0x12); uleb(this.b, f); return this; }
   returnCallIndirect(type) { this.b.push(0x13); uleb(this.b, type); this.b.push(0); return this; }
   callIndirect(type) { this.b.push(0x11); uleb(this.b, type); this.b.push(0); return this; }
-  bytes() {
-    const out = this.header(); return out.concat(this.b, [0x0b]);
+  // Gives locals their numbers. V8's first compiler keeps a place on the stack for
+  // each and clears it at each entry, so temporary ones share places. Code only
+  // goes forward, except at the end of a loop: a temporary local is needed from its
+  // first to its last use in the order of the code. If it comes from before a loop,
+  // the next turn needs it too, so it keeps its place to the end of the loop.
+  assign() {
+    const { uses, loops, params } = this, all = params + this.locals.length, first = new Int32Array(all).fill(-1), last = new Int32Array(all), order = [];
+    for (let n = 0; n < uses.length; n += 2) { const l = uses[n + 1]; if (first[l] < 0) { first[l] = n; if (l >= params) order.push(l); } last[l] = n; }
+    const kinds = [I32, I64, V128].map(type => ({ type, count: 0, free: [], used: [] })), of = {}, place = new Int32Array(all);
+    for (const k of kinds) of[k.type] = k;
+    for (const l of order) if (!this.temps.has(l)) place[l] = of[this.locals[l - params]].count++;
+    for (const l of order) if (this.temps.has(l)) { // in the order of the first use
+      const k = of[this.locals[l - params]], from = first[l], end = last[l]; let to = end;
+      for (let n = k.used.length; n--;) if (k.used[n][1] < from) { k.free.push(k.used[n][0]); k.used[n] = k.used.at(-1); k.used.pop(); }
+      for (const p of loops) if (p.from > from && p.from <= end && p.to > to) to = p.to;
+      place[l] = k.free.pop() ?? k.count++; k.used.push([place[l], to]);
+    }
+    let base = params; for (const k of kinds) { k.base = base; base += k.count; }
+    this.groups = kinds.filter(k => k.count).map(k => [k.count, k.type]); this.count = base - params;
+    return l => l < params ? l : of[this.locals[l - params]].base + place[l];
   }
-  hintBytes(index) { // offsets count from the start of the locals
-    const at = this.header().length, out = []; uleb(out, index); uleb(out, this.hints.length / 2);
-    for (let n = 0; n < this.hints.length; n += 2) { uleb(out, at + this.hints[n]); out.push(1, this.hints[n + 1]); }
+  bytes() {
+    const number = this.assign(), { b, uses, hints } = this, out = []; let from = 0, h = 0;
+    uleb(out, this.groups.length); for (const [n, t] of this.groups) { uleb(out, n); out.push(t); }
+    this.placed = []; // hints, from the start of the locals
+    const copy = to => {
+      for (; h < hints.length && hints[h] < to; h += 2) this.placed.push(out.length + hints[h] - from, hints[h + 1]);
+      for (; from < to; from++) out.push(b[from]);
+    };
+    for (let n = 0; n < uses.length; n += 2) { copy(uses[n]); uleb(out, number(uses[n + 1])); }
+    copy(b.length); out.push(0x0b);
     return out;
   }
-  header() {
-    const out = [], groups = [];
-    for (const t of this.locals) { const g = groups.at(-1); if (g?.[1] === t) g[0]++; else groups.push([1, t]); }
-    uleb(out, groups.length);
-    for (const [n, t] of groups) { uleb(out, n); out.push(t); }
+  hintBytes(index) { // after bytes()
+    const out = [], { placed } = this; uleb(out, index); uleb(out, placed.length / 2);
+    for (let n = 0; n < placed.length; n += 2) { uleb(out, placed[n]); out.push(1, placed[n + 1]); }
     return out;
   }
 }
@@ -115,8 +142,8 @@ function buildModule(functions, shared) {
 
 // ---- reading the decoded code
 // Places in a bxInstruction_c: its handler, the trace it is linked to, its
-// length (of its group), and the stamp of the link.
-const HANDLER = 0, NEXT = 4, LENGTH = 10, LINK_STAMP = 28;
+// opcode, its length (of its group), the distance of a jump, and the stamp of the link.
+const HANDLER = 0, NEXT = 4, OPCODE = 8, LENGTH = 10, ID = 24, LINK_STAMP = 28;
 const SIZES = { b: 1, w: 2, d: 4, q: 8 };
 const CC = { O: 1, NO: 1, B: 1, NB: 1, Z: 1, NZ: 1, BE: 1, NBE: 1, S: 1, NS: 1, P: 1, NP: 1, L: 1, NL: 1, LE: 1, NLE: 1 };
 
@@ -416,12 +443,12 @@ class Jit {
     if (!r) return null;
     this.analyse(r); this.flagsDead(r); this.placeRegisters(r);
     const c = new Code(1), o = this.o; c.memory = this.block;
-    const L = { base: c.local(I64), n: c.local(I32), limit: c.local(I32), access: c.local(I32), fr: c.local(I64), fa: c.local(I64), ea: c.local(I64), t: c.local(I64), e: c.local(I32), page: c.local(I64), host: c.local(I32), left: c.local(I64) };
+    const L = { base: c.local(I64), n: c.local(I32), limit: c.local(I32), access: c.local(I32), fr: c.local(I64), fa: c.local(I64), left: c.local(I64) }; // and ea, e, page, host: new ones at each place()
     const reg = Array(16).fill(-1);
     const R = n => { if (!(n >= 0 && n < 16)) throw new Error("register " + n); if (reg[n] < 0) reg[n] = c.local(I64); return reg[n]; };
     let writesFlags = false, loops = false, memoryUsed = false;
     for (const b of r.order) { if (b.header) loops = true; for (const i of b.code) { if (i.writes || i.k === "other") writesFlags = true; if (i.k === "calli" || !["nop", "jcc", "jmp", "other", "lea", "zero"].includes(i.k) && (!i.reg || !MEMORY_KINDS.has(i.k))) memoryUsed = true; } }
-    const temp = type => c.local(type);
+    const temp = type => c.temp(type);
     // Halves of vector registers: number 2 * register + 1 for the upper one.
     // Only within straight code: at the other joints all of them are in memory.
     const vreg = [];
@@ -458,7 +485,7 @@ class Jit {
       // carries
       if (f.k === "add" || f.k === "adc") c.get(f.a).get(f.b).op("i64and").get(f.a).get(f.b).op("i64or").get(f.r).i64(-1).op("i64xor").op("i64and").op("i64or");
       else c.get(f.a).i64(-1).op("i64xor").get(f.b).op("i64and").get(f.a).i64(-1).op("i64xor").get(f.b).op("i64xor").get(f.r).op("i64and").op("i64or");
-      c.tee(L.t).i64(8).op("i64and").get(L.t);
+      const t = temp(I64); c.tee(t).i64(8).op("i64and").get(t);
       // the top two bits go to 31 and 30
       if (f.size === 2) return c.i64(16).op("i64shl").i64(0xc0000000).op("i64and").op("i64or");
       if (s64) c.i64(62).op("i64shr_u").i64(30).op("i64shl");
@@ -639,6 +666,7 @@ class Jit {
       const rip = ripBase(i.base), b = rip ? [-1, i.groupEnd] : i.base < 16 ? valueOf(i.base) : [-2, 0], x = i.index !== 4 && i.index < 16 ? valueOf(i.index) : [-3, 0];
       const key = [b[0], x[0], x[0] < 0 ? 0 : i.scale, i.seg === 4 || i.seg === 5 ? i.seg : 0].join(), at = b[1] + i.disp + x[1] * 2 ** i.scale;
       const how = size | (write ? 256 : 0) | (aligned ? 512 : 0), g = groups.get(key);
+      L.host = temp(I32);
       if (g && (g.write || !write) && Math.max(g.max, at + size) - Math.min(g.min, at) <= (g.write ? WRITE_SPAN : SPAN)) {
         g.min = Math.min(g.min, at); g.max = Math.max(g.max, at + size); counted("grouped");
         const own = () => c.get(g.host).later(I32, () => at - g.min).op("i32add");
@@ -648,8 +676,8 @@ class Jit {
         c.get(L.host).end().set(L.host);
         return;
       }
-      const n = { min: at, max: at + size, write: !!write, host: c.local(I32) }, span = () => n.max - n.min, own = () => at - n.min;
-      groups.set(key, n);
+      const n = { min: at, max: at + size, write: !!write, host: temp(I32) }, span = () => n.max - n.min, own = () => at - n.min;
+      groups.set(key, n); L.ea = temp(I64); L.e = temp(I32); L.page = temp(I64);
       address(i).later(I64, () => -own()).op("i64add").set(L.ea);
       lookup(span, write);
       if (aligned) c.get(L.ea).op("wrap").later(I32, own).op("i32add").i32(size - 1).op("i32and").op("i32eqz").op("i32and");
@@ -1357,13 +1385,22 @@ class Jit {
     c.get(next).get(next).load32(HANDLER).returnCallIndirect(T_HANDLER);
     c.end();
   }
-  // link(i): i keeps the link in its copy.
+  nowhere(c, rip) { return c.i32(this.o.rip).load(8).tee(rip).i64(16).op("i64shl").i64(16).op("i64shr_s").get(rip).op("i64ne"); } // is RIP not canonical?
+  // link(i): i keeps the link in its copy. No link ever leads to an address that is
+  // not canonical, so only the slow way asks for that. The jump must not have
+  // happened then: it is taken back, and the usual handler raises the fault.
   linkFunction() {
-    const c = new Code(1), o = this.o, next = c.local(I32);
+    const c = new Code(1), o = this.o, next = c.local(I32), rip = c.local(I64);
     this.proceed(c);
     c.get(0).load32(LINK_STAMP).i32(o.linkStamp).load32().op("i32ge_u").op("i32and");
     c.get(0).load32(NEXT).set(next);
     this.go(c, next);
+    this.nowhere(c, rip); c.if(false);
+    c.get(rip).get(0).load(4, ID).op("i64ext32").op("i64sub").set(rip);
+    c.i32(o.rip).get(rip).store(8).i32(o.prevRip).get(rip).get(0).load(1, LENGTH).op("i64sub").store(8);
+    c.i32(o.icount).i32(o.icount).load(8).i64(1).op("i64sub").store(8);
+    c.get(0).load(2, OPCODE).i64(this.names.indexOf("CALL_Jq")).op("i64eq").if().i32(o.regs + 32).i32(o.regs + 32).load(8).i64(8).op("i64add").store(8).end();
+    c.get(0).get(0).load32(HANDLER).returnCallIndirect(T_HANDLER).end();
     c.get(0).returnCall(SLOW_LINK);
     return c;
   }
@@ -1385,8 +1422,9 @@ class Jit {
   // came back for another reason (an event, a store to code, too many links), or the
   // code behind the call may no longer be the same: TLB flush, mode, alignment check.
   callFunction() {
-    const c = new Code(3), o = this.o, depth = c.local(I32), stamp = c.local(I32);
-    c.i32(o.depth).load32().tee(depth).i32(o.waitingSize).op("i32ge_u").if(false).i32(1).op("return").end();
+    const c = new Code(3), o = this.o, depth = c.local(I32), stamp = c.local(I32), rip = c.local(I64);
+    c.i32(o.depth).load32().tee(depth).i32(o.waitingSize).op("i32ge_u").if(false);
+    c.get(0).if(true); this.nowhere(c, rip); c.if(false).get(0).call(LINK).end().end().i32(1).op("return").end(); // LINK raises the fault
     c.get(depth).i32(3).op("i32shl").get(1).store(8, o.waiting);
     c.i32(o.depth).get(depth).i32(1).op("i32add").store32();
     c.i32(o.linkStamp).load32().set(stamp);

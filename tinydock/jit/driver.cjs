@@ -38,7 +38,7 @@ const SPACE = 2 ** 40, addressOf = key => key % SPACE, modeOf = key => Math.floo
 // For tests: thread: false translates between slices, eager translates code
 // when it is decoded (1: of programs, 2: all), delay lets results arrive this
 // many ms late, and links is the number of TLB flushes after which to start over.
-const DEFAULTS = { on: true, limit: 48, threshold: 6, budget: 1000000, batch: 8, maxInstructions: 400, nice: 10, share: 0.96, idle: 1, settle: 4, pending: 4,
+const DEFAULTS = { on: true, limit: 48, threshold: 6, budget: 1000000, batch: 64, maxInstructions: 400, nice: 10, share: 0.96, idle: 1, settle: 4, pending: 4, gather: 1000,
   thread: true, eager: 0, delay: 0, fade: 16000, flood: 500, links: 0xc0000000, log() {} };
 
 // CPU time of this thread in ms. Older versions of Node cannot tell: then the
@@ -84,7 +84,8 @@ class Driver {
     this.base = this.env.o.base = this.table.length; // the first place in the table for regions
     // with all that a translation depends on, besides the code and its mode
     if (port) this.shared = new Shared(port, JSON.stringify([this.env.o, this.env.names.length, rest.maxInstructions, rest.skip]));
-    this.modules = new Set(); this.total = 0; this.epoch = 0; this.aged = 0;
+    this.modules = new Set(); this.natives = new Map(); this.total = 0; this.epoch = 0; this.aged = 0;
+    this.wanted = new Set(); this.since = 0; // hot code that is not asked for yet, see choose()
     this.waiting = new Map(); this.id = 0;  // requested modules and their memory
     this.busy = this.used = this.share = this.measured = 0; this.crowded = true; // see measure()
     this.cpus = new Cpus(); this.checked = performance.now(); this.load = undefined;
@@ -130,6 +131,7 @@ class Driver {
       if (!this.crowded) this.choose(n);
       else { this.stats.postponed += n; if (this.shared?.places.size) this.choose(n); }
     }
+    if (this.wanted.size && this.on && !this.failed) this.ask();
     if (this.stamp() > this.options.links) this.restart();
     return result;
   }
@@ -160,14 +162,27 @@ class Driver {
       this.counts.set(key, c);
       // at samples 1, 2, 4 and so on: another VM can have other code there
       if (this.shared?.has(key) && !(c & (c - 1)) && !this.regions.has(key) && this.adopt(key)) continue;
-      if (this.crowded || c < threshold || this.asked.has(key)) continue;
+      if (this.crowded || c < threshold || this.asked.has(key) || this.wanted.has(key)) continue;
       if (!this.regions.has(key)) hot.push(key);
       else { this.counts.delete(key); if (this.changed(key)) { hot.push(key); this.stats.changed++; } }
     }
-    for (let i = 0; i < hot.length; i += this.options.batch) {
+    if (hot.length && !this.wanted.size) this.since = performance.now();
+    for (const key of hot) this.wanted.add(key);
+    this.ask();
+  }
+  // Ask for modules: full ones at once, others when their first region has waited.
+  // V8 puts the code of each module in a place of its own, and going from one to
+  // another is slow: the fewer modules, the better. The first ones are needed soon,
+  // but what gets hot when there is much already can wait longer, up to gather ms.
+  ask() {
+    const { batch, gather, pending, thread } = this.options;
+    if (this.crowded) this.wanted.clear(); // since they were gathered: they come again too
+    if (!this.wanted.size || this.wanted.size < batch && performance.now() - this.since < Math.min(gather, 20 + this.regions.size / 2)) return;
+    const hot = [...this.wanted]; this.wanted.clear();
+    for (let i = 0; i < hot.length; i += batch) {
       // The rest comes again with later samples.
-      if (this.waiting.size >= this.options.pending) { this.stats.postponed += hot.length - i; break; }
-      this.request(hot.slice(i, i + this.options.batch), !this.options.thread);
+      if (this.waiting.size >= pending) { this.stats.postponed += hot.length - i; break; }
+      this.request(hot.slice(i, i + batch), !thread);
     }
   }
   // Samples that make code hot now: more of them when a lot is translated and little room is left.
@@ -263,7 +278,9 @@ class Driver {
     catch (e) { this.error(e); for (const r of m.regions) this.reject(r.key); }
     if (!instance) { M._free(block); return; }
     if (!fits) M._td_jit_shrink(block, m.used); // to a smaller size: it stays in its place
-    const module = { size: m.size, block, epoch: this.epoch, regions: [] };
+    // A module can come more than once, for other regions of it. V8 has it once, and
+    // all of it as long as one of them is in use.
+    const native = this.natives.get(m.module) ?? { size: m.size, uses: 0 }, module = { native, module: m.module, block, epoch: this.epoch, regions: [] };
     m.regions.forEach((r, n) => {
       if (fits && !fits(r)) return;
       const p = M._malloc(r.bytes.length) >>> 0, f = p && M._malloc(r.fills.length || 1) >>> 0;
@@ -279,10 +296,8 @@ class Driver {
       module.regions.push([r.key, place]);
       stats.regions++; if (fits) stats.shared++; stats.blocks += r.blocks; stats.guestInstructions += r.instructions; stats.stepped += r.stepped;
     });
-    // A module can come more than once, for other regions of it. V8 has it once.
-    if (fits) module.size = Math.ceil(m.size * module.regions.length / m.regions.length);
-    this.modules.add(module); this.total += module.size;
-    stats.modules++; stats.bytes += module.size;
+    this.modules.add(module); stats.modules++;
+    if (!native.uses++) { this.natives.set(m.module, native); this.total += m.size; stats.bytes += m.size; }
     this.limit();
   }
   // Which modules ran since the last look?
@@ -312,12 +327,12 @@ class Driver {
       const left = this.regions.get(key) - 1; if (left) this.regions.set(key, left); else this.regions.delete(key);
     }
     M._free(m.block);
-    this.modules.delete(m); this.total -= m.size; this.stats.freed += m.regions.length;
+    this.modules.delete(m); if (!--m.native.uses) { this.natives.delete(m.module); this.total -= m.native.size; } this.stats.freed += m.regions.length;
   }
   // Forget what the helper thread still works on.
   drop() {
     for (const block of this.waiting.values()) this.M._free(block);
-    this.waiting.clear(); this.asked.clear();
+    this.waiting.clear(); this.asked.clear(); this.wanted.clear();
   }
   stamp() { return new DataView(this.memory.buffer).getUint32(this.env.o.linkStamp, true); }
   // The stamps that say if a link is still valid are nearly used up. Regions

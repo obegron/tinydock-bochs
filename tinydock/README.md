@@ -71,6 +71,17 @@ interpreter's own handlers.
 - Code is hot after 6 samples. Half of all samples are forgotten every 16 s.
   Without that, an idle k3s cluster translated about 70 regions a second forever
   and gained nothing: 97% of a core instead of 69%.
+- Hot regions are gathered before a module is made of them, up to 64: for 20 ms at
+  first, and up to 1 s when there are 2,000 regions already. V8 puts the code of each
+  module in a place of its own, and going from one to another costs time. With one
+  module for each time slice there were 3 regions in each. Now 200 small processes
+  take about 10% less time, and starting five tools of k3s 4% less. With 256
+  regions first starts became slower, since all of them wait for the last.
+- V8's first compiler keeps all locals of a function on the stack and clears them at
+  each entry. So temporary ones share places (`temp` and `assign()` in `jit.cjs`): 23
+  locals in the middle case instead of 73. The first compile takes 30% less time.
+  Use `temp` only for what is written before each use, and not kept from one turn of a
+  loop to the next.
 - At most 48 MB of WebAssembly is kept. What ran longest ago is freed.
 - Nothing new is translated while the computer is full, for instance when many
   VMs start at the same time: when the guest gets less than 96% of a core, or
@@ -96,7 +107,11 @@ interpreter's own handlers.
 - `tests/faults.c` compares registers, flags and memory with a real CPU when
   instructions in hot code fault, and for unusual calls and returns, such as
   `longjmp`, switched stacks and signals. It also compares the error code of
-  each fault, and calls code whose page is missing.
+  each fault, and calls code whose page is missing. The last page of the address
+  space jumps to behind its end: a direct jump there must fault itself. Up to
+  0.22.1 translated code went there first (see `linkFunction` in `jit.cjs`).
+  Run it with `"eager":0` too: with `eager` no calls are nested in it, as code is
+  translated before what is behind a call has run.
 - `tests/x87.c` compares all x87 instructions with a real CPU. The other checks do
   not cover them, and `0 % 60` was NaN in JavaScript up to v0.11.0: the compiler
   turned a call into a jump that it must not. `tests/tail-calls.sh` finds such
