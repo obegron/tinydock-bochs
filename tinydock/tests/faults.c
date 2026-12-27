@@ -22,6 +22,10 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     mix(g[REG_RIP] - code_base); mix((uint64_t) info->si_addr - code_base); mix(g[REG_ERR]); mix(g[REG_RDI]); mix(sig);
     mprotect(code, 12288, PROT_READ | PROT_WRITE | PROT_EXEC); return;
   }
+  if (cure == 4) { // a jump to nowhere: go back to the caller, whose address is still the last on the stack
+    mix(g[REG_RIP] - code_base); mix(g[REG_RAX]); mix(g[REG_RSP] & 15); mix(g[REG_EFL] & 0x8d5); mix((uint64_t) info->si_addr); mix(g[REG_ERR]); mix(sig);
+    g[REG_RIP] = *(uint64_t *) g[REG_RSP]; g[REG_RSP] += 8; return;
+  }
   // RAX to R15 as the instructions left them. RSP, RDI and RSI hold addresses.
   static const int regs[] = { REG_RAX, REG_RBX, REG_RCX, REG_RDX, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15 };
   for (unsigned n = 0; n < 12; n++) mix(g[regs[n]]);
@@ -88,6 +92,30 @@ static void __attribute__((noinline)) fetches(void)
   }
   mix(faults); munmap(code, 12288);
 }
+// Direct jumps and calls from the last page of the address space to behind its end,
+// where addresses are not canonical: the jump itself faults, and changes nothing.
+static uint64_t nested(uint64_t n, uint64_t (*f)(uint64_t), uint64_t x); static uint64_t (*volatile nest)(uint64_t, uint64_t (*)(uint64_t), uint64_t) = nested;
+static uint64_t __attribute__((noinline)) nested(uint64_t n, uint64_t (*f)(uint64_t), uint64_t x) { return n ? nest(n - 1, f, x + 1) * 3 + n : f(x) + 1; }
+static void __attribute__((noinline)) beyond(void)
+{
+  static const uint8_t jumps[][24] = { // lea 5(%rdi), %rax; test $7, %dil; then the jump, and ret
+    { 0x48, 0x8d, 0x47, 5, 0x40, 0xf6, 0xc7, 7, 0xe9, 0, 0x20, 0, 0, 0xc3 },         // jmp
+    { 0x48, 0x8d, 0x47, 5, 0x40, 0xf6, 0xc7, 7, 0xe8, 0, 0x20, 0, 0, 0xc3 },         // call
+    { 0x48, 0x8d, 0x47, 5, 0x40, 0xf6, 0xc7, 7, 0x0f, 0x84, 0, 0x20, 0, 0, 0xc3 },   // jz: one time in eight
+    { 0x48, 0x8d, 0x47, 5, 0x40, 0xf6, 0xc7, 7, 0x74, 1, 0xc3, 0xe8, 0, 0, 0, 0x7f, 0xc3 } }; // the same with a call far away
+  code = mmap((void *) 0x7fffffffe000, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (code != (void *) 0x7fffffffe000) { printf("beyond: no page there\n"); return; }
+  cure = 4; code_base = (uint64_t) code; uint64_t before = faults;
+  for (int j = 0; j < 4; j++) {
+    memcpy(code + 256 * j, jumps[j], sizeof jumps[j]); uint64_t (*volatile call)(uint64_t) = (uint64_t (*)(uint64_t)) (code + 256 * j);
+    for (int n = 0; n < 6000; n++) mix(call(n));
+  }
+  // The same call inside of up to 40 others. The code behind it must have run once to be translated with it.
+  memcpy(code + 2048, jumps[1], sizeof jumps[1]);
+  uint64_t (*volatile call)(uint64_t) = (uint64_t (*)(uint64_t)) (code + 2048), (*volatile behind)(uint64_t) = (uint64_t (*)(uint64_t)) (code + 2048 + 13);
+  for (int n = 0; n < 20000; n++) { behind(n); mix(nest(n % 41, call, n)); }
+  mix(faults - before); munmap(code, 4096);
+}
 #define DONE(name) printf("%-18s %016lx\n", name, digest); fflush(stdout); digest = 0xcbf29ce484222325ull;
 int main(void)
 {
@@ -97,7 +125,7 @@ int main(void)
   EACH(page, 0, PAGE) EACH(cross, 0, CROSS) EACH(canonical, 1, ODD)
   SEVERAL(page, 0, PAGE) SEVERAL(cross, 0, CROSS) SEVERAL(near, 0, NEAR) SEVERAL(canonical, 1, ODD)
   FAULT(movdqa, "movdqa (%%rsi), %%xmm3", 2, LOW) FAULT(storedqa, "movdqa %%xmm0, (%%rsi)", 2, LOW) FAULT(pxor, "pxor (%%rsi), %%xmm3", 2, LOW)
-  digest = 0xcbf29ce484222325ull; fetches(); DONE("fetches")
+  digest = 0xcbf29ce484222325ull; fetches(); DONE("fetches") beyond(); DONE("beyond")
   for (int n = 0; n < 3000; n++) mix(deep(n % 90, n)); DONE("deep") for (int n = 0; n < 200; n++) mix(twice(n % 14, n)); DONE("twice")
   for (volatile int n = 0; n < 3000; n++) { int v = setjmp(back); if (v) mix(v); else mix(far(n % 50, n)); } DONE("longjmp")
   table[0] = f0; table[1] = f1; table[2] = f2; table[3] = f3; uint64_t x = 1; for (int n = 0; n < 60000; n++) x = table[(x >> 5 ^ n) & 3](x, n) + 1; mix(x); DONE("indirect")
