@@ -427,8 +427,8 @@ kernel with `tinydock/netfs-append.patch`: Linux 6.18 does not drop the last
 page of a cached file when a program appends to it with O_APPEND, and those that
 have the file open read zeros instead of the new part. `tests/append.c` finds
 that; it needs files of the image that nothing has changed yet.
-Linux 7.4 has a fix of its own, so the patch is not needed from there on; 6.18.71
-and 7.3.11 still need it.
+Linux 7.4 still needs the patch: without it, 5 of the 12 cases of that test read
+zeros. It applies there unchanged.
 
 ## Network
 
