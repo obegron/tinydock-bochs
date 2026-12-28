@@ -29,16 +29,18 @@ const SPACE = 2 ** 40, addressOf = key => key % SPACE, modeOf = key => Math.floo
 // four times as much when that memory is 3/4 full (from 1/2 on) and this many
 // regions were asked for lately; with fewer of either it rises less (0: never).
 // nice: the priority of the helper thread (Linux). pending: modules that the
-// helper thread may have waiting. Translating starts when the guest gets this
+// helper thread may have waiting. The computer is not full when the guest gets this
 // share of a core, after settle measurements of 50 ms of work each, and when no
 // more CPUs are busy than there are real cores (idle: this many times that), or
 // than 3/4 of the CPUs if these share no cores. See measure().
+// full: samples that make code hot while the computer is full, one module at a
+// time (0: nothing is translated then).
 // port: to a store that VMs of this process share, see store.cjs. What another VM
 // translated is used at the first sample, also when the computer is full.
 // For tests: thread: false translates between slices, eager translates code
 // when it is decoded (1: of programs, 2: all), delay lets results arrive this
 // many ms late, and links is the number of TLB flushes after which to start over.
-const DEFAULTS = { on: true, limit: 48, threshold: 6, budget: 1000000, batch: 64, maxInstructions: 400, nice: 10, share: 0.96, idle: 1, settle: 4, pending: 4, gather: 1000,
+const DEFAULTS = { on: true, limit: 48, threshold: 6, budget: 1000000, batch: 64, maxInstructions: 400, nice: 10, share: 0.96, full: 60, idle: 1, settle: 4, pending: 4, gather: 1000,
   thread: true, eager: 0, delay: 0, fade: 16000, flood: 500, links: 0xc0000000, log() {} };
 
 // CPU time of this thread in ms. Older versions of Node cannot tell: then the
@@ -127,16 +129,14 @@ class Driver {
     const result = this.M._td_run(), n = this.M._td_jit_take_samples();
     this.busy += performance.now() - begin; this.used += threadCpu() - cpu;
     if (this.busy > 50) this.measure();
-    if (n && this.on && !this.failed) {
-      if (!this.crowded) this.choose(n);
-      else { this.stats.postponed += n; if (this.shared?.places.size) this.choose(n); }
-    }
+    if (n && this.on && !this.failed) this.choose(n);
     if (this.wanted.size && this.on && !this.failed) this.ask();
     if (this.stamp() > this.options.links) this.restart();
     return result;
   }
-  // Is there room for the helper threads? Translating while the computer is full
-  // slows the guests down, for instance when many VMs start at the same time.
+  // Is there room for the helper threads? Translating as usual while the computer is
+  // full slows the guests down, for instance when many VMs start at the same time.
+  // Then only what is very hot pays, see threshold().
   // Two things tell: which part of a core the guest gets when it runs, and how
   // many CPUs are busy, compared with the real cores: two busy CPUs that share a
   // core slow each other down, though each guest seems to have one for itself.
@@ -145,12 +145,13 @@ class Driver {
     const { settle, share, idle } = this.options;
     this.share += (Math.min(1, this.used / this.busy) - this.share) / Math.min(++this.measured, 8);
     this.busy = this.used = 0;
-    const now = performance.now();
+    const now = performance.now(), before = this.crowded;
     if (now - this.checked > 200) { this.load = this.cpus.busy(); this.checked = now; }
     if (!share) this.crowded = false; // for tests
     else if (this.measured < settle || this.load === undefined) return;
     else if (this.crowded) this.crowded = this.share < share || this.load > Math.max(1.5, idle * this.cpus.full);
     else this.crowded = this.share < share - 0.04 || this.load > Math.max(2, 1.25 * idle * this.cpus.full);
+    if (this.crowded && !before) this.wanted.clear(); // not hot enough now: they come again with more samples
   }
   choose(n) {
     const s = new Uint32Array(this.memory.buffer, this.samples, n * 2), hot = [];
@@ -162,7 +163,7 @@ class Driver {
       this.counts.set(key, c);
       // at samples 1, 2, 4 and so on: another VM can have other code there
       if (this.shared?.has(key) && !(c & (c - 1)) && !this.regions.has(key) && this.adopt(key)) continue;
-      if (this.crowded || c < threshold || this.asked.has(key) || this.wanted.has(key)) continue;
+      if (c < threshold || this.asked.has(key) || this.wanted.has(key)) continue;
       if (!this.regions.has(key)) hot.push(key);
       else { this.counts.delete(key); if (this.changed(key)) { hot.push(key); this.stats.changed++; } }
     }
@@ -175,8 +176,7 @@ class Driver {
   // another is slow: the fewer modules, the better. The first ones are needed soon,
   // but what gets hot when there is much already can wait longer, up to gather ms.
   ask() {
-    const { batch, gather, pending, thread } = this.options;
-    if (this.crowded) this.wanted.clear(); // since they were gathered: they come again too
+    const { batch, gather, thread } = this.options, pending = this.crowded ? 1 : this.options.pending;
     if (!this.wanted.size || this.wanted.size < batch && performance.now() - this.since < Math.min(gather, 20 + this.regions.size / 2)) return;
     const hot = [...this.wanted]; this.wanted.clear();
     for (let i = 0; i < hot.length; i += batch) {
@@ -185,10 +185,12 @@ class Driver {
       this.request(hot.slice(i, i + batch), !thread);
     }
   }
-  // Samples that make code hot now: more of them when a lot is translated and little room is left.
+  // Samples that make code hot now: more of them when a lot is translated and little
+  // room is left, and when the computer is full.
   threshold() {
-    const { threshold, flood, fade } = this.options, now = performance.now();
-    if (!flood) return threshold;
+    const { flood, fade, full: crowd } = this.options, now = performance.now();
+    const threshold = !this.crowded ? this.options.threshold : crowd ? Math.max(crowd, this.options.threshold) : Infinity;
+    if (!flood || this.crowded) return threshold;
     this.recent *= Math.exp((this.told - now) / (fade || 16000)); this.told = now;
     const full = Math.min(1, Math.max(0, 4 * this.total / (this.options.limit * MB) - 2));
     return threshold * (1 + 3 * full * Math.min(1, this.recent / flood));
