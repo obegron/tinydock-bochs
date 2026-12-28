@@ -90,9 +90,10 @@ interpreter's own handlers.
   Full is when the guest gets less than 96% of a core, or when more CPUs are busy
   than there are real cores (3/4 of the CPUs if these share no cores). Once it is
   not full, it stays so until the guest gets less than 92%, or 25% more CPUs are
-  busy. Up to 0.23.0 nothing was translated then: with 8 or 16 VMs at once on 8 cores,
-  work of half a minute takes 8 to 9% less time now, longer work more. Translating as usual was up to 27% slower
-  than not at all. Otherwise at most 4 modules wait for the helper thread.
+  busy. Up to 0.23.0 nothing was translated then: with 8 or 16 VMs at once on 8
+  cores, work of half a minute takes 8 to 9% less time now, longer work more.
+  Translating as usual was up to 27% slower than not at all. When the computer is not
+  full, at most 4 modules wait for the helper thread.
 - After a change here, run tinydock's `tools/cpu-correctness.mjs DIST --jit`,
   also with `--jit='{"eager":2}'` (kernel code too),
   `--jit='{"eager":0,"threshold":1,"limit":1,"delay":20,"share":0}'` (late
