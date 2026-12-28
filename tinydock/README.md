@@ -85,11 +85,13 @@ interpreter's own handlers.
 - At most 48 MB of WebAssembly is kept. What ran longest ago is freed.
 - Only very hot code (60 samples instead of 6) is translated while the computer is
   full, for instance when many VMs start at the same time, and one module at a time.
+  Before that a VM must have done 10 s of work: for one that lives only a few seconds
+  it does not pay, and a suite with hundreds of those became 3 to 9% slower.
   Full is when the guest gets less than 96% of a core, or when more CPUs are busy
   than there are real cores (3/4 of the CPUs if these share no cores). Once it is
   not full, it stays so until the guest gets less than 92%, or 25% more CPUs are
-  busy. Up to 0.23.0 nothing was translated then: with 8 to 24 VMs at once on 8 cores,
-  the same work takes 9 to 14% less time now. Translating as usual was up to 27% slower
+  busy. Up to 0.23.0 nothing was translated then: with 8 or 16 VMs at once on 8 cores,
+  work of half a minute takes 8 to 9% less time now, longer work more. Translating as usual was up to 27% slower
   than not at all. Otherwise at most 4 modules wait for the helper thread.
 - After a change here, run tinydock's `tools/cpu-correctness.mjs DIST --jit`,
   also with `--jit='{"eager":2}'` (kernel code too),

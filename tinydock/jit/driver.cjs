@@ -34,13 +34,14 @@ const SPACE = 2 ** 40, addressOf = key => key % SPACE, modeOf = key => Math.floo
 // more CPUs are busy than there are real cores (idle: this many times that), or
 // than 3/4 of the CPUs if these share no cores. See measure().
 // full: samples that make code hot while the computer is full, one module at a
-// time (0: nothing is translated then).
+// time (0: nothing is translated then). after: ms of work that a guest must have done
+// before that, since for one that lives only a few seconds it does not pay.
 // port: to a store that VMs of this process share, see store.cjs. What another VM
 // translated is used at the first sample, also when the computer is full.
 // For tests: thread: false translates between slices, eager translates code
 // when it is decoded (1: of programs, 2: all), delay lets results arrive this
 // many ms late, and links is the number of TLB flushes after which to start over.
-const DEFAULTS = { on: true, limit: 48, threshold: 6, budget: 1000000, batch: 64, maxInstructions: 400, nice: 10, share: 0.96, full: 60, idle: 1, settle: 4, pending: 4, gather: 1000,
+const DEFAULTS = { on: true, limit: 48, threshold: 6, budget: 1000000, batch: 64, maxInstructions: 400, nice: 10, share: 0.96, full: 60, after: 10000, idle: 1, settle: 4, pending: 4, gather: 1000,
   thread: true, eager: 0, delay: 0, fade: 16000, flood: 500, links: 0xc0000000, log() {} };
 
 // CPU time of this thread in ms. Older versions of Node cannot tell: then the
@@ -89,7 +90,7 @@ class Driver {
     this.modules = new Set(); this.natives = new Map(); this.total = 0; this.epoch = 0; this.aged = 0;
     this.wanted = new Set(); this.since = 0; // hot code that is not asked for yet, see choose()
     this.waiting = new Map(); this.id = 0;  // requested modules and their memory
-    this.busy = this.used = this.share = this.measured = 0; this.crowded = true; // see measure()
+    this.busy = this.used = this.share = this.measured = this.worked = 0; this.crowded = true; // see measure()
     this.cpus = new Cpus(); this.checked = performance.now(); this.load = undefined;
     this.places = []; this.retired = [];    // free places in the table, and those that old decoded code can still name
     this.faded = this.told = performance.now(); this.recent = 0; // see threshold()
@@ -129,7 +130,10 @@ class Driver {
     const result = this.M._td_run(), n = this.M._td_jit_take_samples();
     this.busy += performance.now() - begin; this.used += threadCpu() - cpu;
     if (this.busy > 50) this.measure();
-    if (n && this.on && !this.failed) this.choose(n);
+    if (n && this.on && !this.failed) {
+      if (!this.crowded || this.old() || this.shared?.places.size) this.choose(n);
+      else this.stats.postponed += n;
+    }
     if (this.wanted.size && this.on && !this.failed) this.ask();
     if (this.stamp() > this.options.links) this.restart();
     return result;
@@ -144,7 +148,7 @@ class Driver {
   measure() {
     const { settle, share, idle } = this.options;
     this.share += (Math.min(1, this.used / this.busy) - this.share) / Math.min(++this.measured, 8);
-    this.busy = this.used = 0;
+    this.worked += this.used; this.busy = this.used = 0;
     const now = performance.now(), before = this.crowded;
     if (now - this.checked > 200) { this.load = this.cpus.busy(); this.checked = now; }
     if (!share) this.crowded = false; // for tests
@@ -153,6 +157,8 @@ class Driver {
     else this.crowded = this.share < share - 0.04 || this.load > Math.max(2, 1.25 * idle * this.cpus.full);
     if (this.crowded && !before) this.wanted.clear(); // not hot enough now: they come again with more samples
   }
+  // Has the guest worked long enough to translate on a full computer?
+  old() { return this.options.full && this.worked >= this.options.after; }
   choose(n) {
     const s = new Uint32Array(this.memory.buffer, this.samples, n * 2), hot = [];
     if (this.counts.size > KEYS) this.counts.clear();
@@ -188,8 +194,8 @@ class Driver {
   // Samples that make code hot now: more of them when a lot is translated and little
   // room is left, and when the computer is full.
   threshold() {
-    const { flood, fade, full: crowd } = this.options, now = performance.now();
-    const threshold = !this.crowded ? this.options.threshold : crowd ? Math.max(crowd, this.options.threshold) : Infinity;
+    const { flood, fade } = this.options, now = performance.now();
+    const threshold = !this.crowded ? this.options.threshold : this.old() ? Math.max(this.options.full, this.options.threshold) : Infinity;
     if (!flood || this.crowded) return threshold;
     this.recent *= Math.exp((this.told - now) / (fade || 16000)); this.told = now;
     const full = Math.min(1, Math.max(0, 4 * this.total / (this.options.limit * MB) - 2));
