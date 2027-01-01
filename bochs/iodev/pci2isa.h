@@ -57,6 +57,7 @@ private:
     Bit8u apms;
     Bit8u irq_registry[16];
     Bit32u irq_level[4][16];
+    Bit32u pirq_level[4]; // devices that hold PIRQA-D, for the I/O APIC
     Bit8u pci_reset;
   } s;
 
