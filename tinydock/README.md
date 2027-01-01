@@ -125,6 +125,11 @@ interpreter's own handlers.
 - `tests/simd-float.c` does the same for floating point in SSE, AVX, F16C and FMA.
   DPPS, DPPD and VDPPS differ from an AMD Zen 3 in which of several NaNs they
   return; everything else is the same.
+- `node tinydock/tests/shared-irq.mjs TINYDOCK_FOLDER` uses the disk, the root
+  file system and the console of a VM at once. They share an interrupt line, and
+  the guest takes it as edge triggered: up to 0.24.0 a device that raised it while
+  another one held it was never heard again, and the guest stood still. That hit
+  about 1 of 50 starts with a disk on a busy computer, and this test in seconds.
 
 Several VMs in one process can share translated code (`store.cjs`). The main
 thread keeps a store, and each VM gets a port to it:

@@ -97,6 +97,7 @@ void bx_piix3_c::init(void)
     for (j=0; j<16; j++) {
       BX_P2I_THIS s.irq_level[i][j] = 0x0;
     }
+    BX_P2I_THIS s.pirq_level[i] = 0x0;
   }
   // initialize readonly registers
   if (BX_P2I_THIS s.chipset == BX_PCI_CHIPSET_I430FX) {
@@ -181,6 +182,8 @@ void bx_piix3_c::register_state(void)
       sprintf(name, "%u_%u", i, j);
       new bx_shadow_num_c(irql, name, &BX_P2I_THIS s.irq_level[i][j]);
     }
+    sprintf(name, "pirq%u", i);
+    new bx_shadow_num_c(irql, name, &BX_P2I_THIS s.pirq_level[i]);
   }
 }
 
@@ -226,7 +229,12 @@ void bx_piix3_c::pci_set_irq(Bit8u devfunc, unsigned line, bool level)
 #if BX_SUPPORT_APIC
   // forward this function call to the ioapic too
   if (DEV_ioapic_present()) {
-    DEV_ioapic_set_irq_level(pirq + 16, level);
+    // tinydock: devices can share a line. It stays up until all have let go.
+    if (level)
+      BX_P2I_THIS s.pirq_level[pirq] |= (1 << (devfunc >> 3));
+    else
+      BX_P2I_THIS s.pirq_level[pirq] &= ~(1 << (devfunc >> 3));
+    DEV_ioapic_set_irq_level(pirq + 16, BX_P2I_THIS s.pirq_level[pirq] != 0);
   }
 #endif
   Bit8u irq = BX_P2I_THIS pci_conf[0x60 + pirq];
@@ -239,11 +247,19 @@ void bx_piix3_c::pci_set_irq(Bit8u devfunc, unsigned line, bool level)
       }
       BX_P2I_THIS s.irq_level[pirq][irq] |= (1 << (devfunc >> 3));
     } else {
+      bool was_up = (BX_P2I_THIS s.irq_level[pirq][irq] >> (devfunc >> 3)) & 1;
       BX_P2I_THIS s.irq_level[pirq][irq] &= ~(1 << (devfunc >> 3));
       if (!BX_P2I_THIS s.irq_level[0][irq] && !BX_P2I_THIS s.irq_level[1][irq] &&
           !BX_P2I_THIS s.irq_level[2][irq] && !BX_P2I_THIS s.irq_level[3][irq]) {
         DEV_pic_lower_irq(irq);
         BX_DEBUG(("PIRQ%c -> IRQ %d = 0", pirq+65, irq));
+      } else if (was_up) {
+        // tinydock: another device on this line still waits. Without ACPI, Linux
+        // takes these lines as edge triggered: when that device raised the line
+        // after its handler had looked, no edge would ever come again, and all
+        // devices on the line stood still. So give it a new edge.
+        DEV_pic_lower_irq(irq);
+        DEV_pic_raise_irq(irq);
       }
     }
   }
